@@ -1,0 +1,20 @@
+services:
+  skafferi:
+    # Built locally from this checkout: docker compose -f compose.example.yaml build
+    image: skafferi:local
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    volumes:
+      # Store private household state outside the git checkout (e.g. /var/lib/skafferi).
+      - ${SKAFFERI_DATA_DIR:-/var/lib/skafferi}:/data
+      # After `docker compose run --rm skafferi init` and setting [mcp] bind = "0.0.0.0:8767",
+      # uncomment the line below to enable hard mode (read-only config.toml inside container):
+      # - ${SKAFFERI_DATA_DIR:-/var/lib/skafferi}/config.toml:/data/config.toml:ro
+    ports:
+      - "127.0.0.1:8767:8767"

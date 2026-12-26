@@ -1,0 +1,310 @@
+[tool.uv]
+package = false
+required-version = ">=0.5"
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+skafferi = { workspace = true }
+skafferi-oda = { workspace = true }
+skafferi-kassal = { workspace = true }
+skafferi-fixture = { workspace = true }
+
+[dependency-groups]
+dev = [
+  "skafferi",
+  "skafferi-oda",
+  "skafferi-kassal",
+  "skafferi-fixture",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "pytest-socket>=0.7",
+  "hypothesis>=6.112",
+  "import-linter>=2.1",
+  "respx>=0.21",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["docs"]
+src = [
+  "packages/skafferi/src",
+  "packages/skafferi-oda/src",
+  "packages/skafferi-kassal/src",
+  "packages/skafferi-fixture/src",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "DTZ", "S", "PT", "TID", "PERF", "C4", "PIE", "RET"]
+
+[tool.ruff.lint.per-file-ignores]
+"packages/*/src/**" = []
+"packages/*/tests/**" = ["S101", "S105", "S106", "TID251"]
+"conftest.py" = ["S101", "TID251"]
+"packages/skafferi/src/skafferi/clock.py" = ["TID251"]
+"packages/skafferi-fixture/src/**" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.now".msg = "Use an injected skafferi.clock.Clock (00 §1.7)."
+"datetime.datetime.utcnow".msg = "Use an injected skafferi.clock.Clock (00 §1.7)."
+"datetime.datetime.today".msg = "Use an injected skafferi.clock.Clock (00 §1.7)."
+"datetime.date.today".msg = "Pass `on: date` explicitly (00 §1.7)."
+"time.time".msg = "Use an injected skafferi.clock.Clock."
+"time.time_ns".msg = "Use an injected skafferi.clock.Clock."
+"time.monotonic".msg = "Use skafferi.clock.Clock.monotonic()."
+"random.random".msg = "No ambient randomness; use an explicit seeded random.Random."
+"random.randint".msg = "No ambient randomness; use an explicit seeded random.Random."
+"random.choice".msg = "No ambient randomness; use an explicit seeded random.Random."
+"random.shuffle".msg = "No ambient randomness; use an explicit seeded random.Random."
+"random.seed".msg = "No ambient randomness; use an explicit seeded random.Random."
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool", "possibly-undefined"]
+files = [
+  "packages/skafferi/src",
+  "packages/skafferi-oda/src",
+  "packages/skafferi-kassal/src",
+  "packages/skafferi-fixture/src",
+  "tools",
+]
+mypy_path = [
+  "packages/skafferi/src",
+  "packages/skafferi-oda/src",
+  "packages/skafferi-kassal/src",
+  "packages/skafferi-fixture/src",
+]
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["defusedxml.*", "apscheduler.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "8.3"
+testpaths = [
+  "packages/skafferi/tests",
+  "packages/skafferi-oda/tests",
+  "packages/skafferi-kassal/tests",
+  "packages/skafferi-fixture/tests",
+]
+addopts = "-ra --strict-markers --strict-config --disable-socket --allow-unix-socket"
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+xfail_strict = true
+filterwarnings = ["error"]
+markers = ["allow_system_clock: allow SystemClock in tests"]
+
+[tool.importlinter]
+root_packages = ["skafferi", "skafferi_oda", "skafferi_kassal", "skafferi_fixture"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+id = "skafferi-layers"
+name = "skafferi: strict layering (edges > services > adapters > infra > clock > domain)"
+type = "layers"
+containers = ["skafferi"]
+exhaustive = true
+layers = [
+  "__main__",
+  "app",
+  "cli | mcp | runtime",
+  "cards",
+  "services",
+  "store | providers | calendar | notify",
+  "transport | config | locale",
+  "clock",
+  "replay",
+  "cart_sync | learning",
+  "composer",
+  "consumption | inventory | meals",
+  "presence",
+  "identity",
+]
+
+[[tool.importlinter.contracts]]
+id = "domain-purity"
+name = "domain modules: no I/O, no wall clock source, no edges"
+type = "forbidden"
+source_modules = [
+  "skafferi.identity",
+  "skafferi.presence",
+  "skafferi.consumption",
+  "skafferi.inventory",
+  "skafferi.meals",
+  "skafferi.composer",
+  "skafferi.cart_sync",
+  "skafferi.learning",
+  "skafferi.replay",
+]
+forbidden_modules = [
+  "skafferi.clock",
+  "skafferi.transport",
+  "skafferi.config",
+  "skafferi.locale",
+  "skafferi.store",
+  "skafferi.providers",
+  "skafferi.calendar",
+  "skafferi.notify",
+  "skafferi.services",
+  "skafferi.cards",
+  "skafferi.mcp",
+  "skafferi.cli",
+  "skafferi.runtime",
+  "skafferi.app",
+  "httpx",
+  "httpcore",
+  "h11",
+  "requests",
+  "urllib3",
+  "aiohttp",
+  "socket",
+  "ssl",
+  "http",
+  "urllib",
+  "mcp",
+  "starlette",
+  "uvicorn",
+  "apscheduler",
+  "apprise",
+  "icalendar",
+  "recurring_ical_events",
+  "sqlite3",
+  "tomllib",
+  "tomlkit",
+  "os",
+  "pathlib",
+  "subprocess",
+  "time",
+  "random",
+  "secrets",
+  "uuid",
+  "asyncio",
+  "threading",
+  "logging",
+]
+
+[[tool.importlinter.contracts]]
+id = "core-no-concrete-providers"
+name = "skafferi core never imports a concrete provider package"
+type = "forbidden"
+source_modules = ["skafferi"]
+forbidden_modules = ["skafferi_oda", "skafferi_kassal", "skafferi_fixture"]
+
+[[tool.importlinter.contracts]]
+id = "providers-independent"
+name = "provider packages are independent of each other"
+type = "independence"
+modules = ["skafferi_oda", "skafferi_kassal", "skafferi_fixture"]
+
+[[tool.importlinter.contracts]]
+id = "providers-public-api-only"
+name = "providers import only skafferi.identity, skafferi.providers, skafferi.transport, skafferi.clock"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["skafferi_oda", "skafferi_kassal", "skafferi_fixture"]
+forbidden_modules = [
+  "skafferi.app",
+  "skafferi.cli",
+  "skafferi.mcp",
+  "skafferi.runtime",
+  "skafferi.cards",
+  "skafferi.services",
+  "skafferi.store",
+  "skafferi.calendar",
+  "skafferi.notify",
+  "skafferi.config",
+  "skafferi.locale",
+  "skafferi.replay",
+  "skafferi.cart_sync",
+  "skafferi.learning",
+  "skafferi.composer",
+  "skafferi.consumption",
+  "skafferi.inventory",
+  "skafferi.meals",
+  "skafferi.presence",
+  "httpx",
+  "httpcore",
+  "h11",
+  "http",
+  "requests",
+  "aiohttp",
+  "urllib3",
+  "socket",
+  "apprise",
+  "tomlkit",
+  "sqlite3",
+  "mcp",
+]
+
+[[tool.importlinter.contracts]]
+id = "transport-sole-http-client"
+name = "only skafferi.transport imports an HTTP client"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+  "skafferi.identity",
+  "skafferi.presence",
+  "skafferi.consumption",
+  "skafferi.inventory",
+  "skafferi.meals",
+  "skafferi.composer",
+  "skafferi.cart_sync",
+  "skafferi.learning",
+  "skafferi.replay",
+  "skafferi.clock",
+  "skafferi.config",
+  "skafferi.locale",
+  "skafferi.store",
+  "skafferi.providers",
+  "skafferi.calendar",
+  "skafferi.notify",
+  "skafferi.services",
+  "skafferi.cards",
+  "skafferi.cli",
+  "skafferi.mcp",
+  "skafferi.runtime",
+  "skafferi.app",
+  "skafferi.__main__",
+]
+forbidden_modules = [
+  "httpx",
+  "httpcore",
+  "h11",
+  "http",
+  "requests",
+  "urllib3",
+  "aiohttp",
+  "apprise",
+]
+
+[[tool.importlinter.contracts]]
+id = "limits-writer-cli-only"
+name = "config.toml writer is reachable only from the local CLI"
+type = "forbidden"
+source_modules = [
+  "skafferi.mcp",
+  "skafferi.runtime",
+  "skafferi.cards",
+  "skafferi.services",
+  "skafferi.store",
+  "skafferi.providers",
+  "skafferi.calendar",
+  "skafferi.notify",
+  "skafferi.transport",
+  "skafferi.locale",
+  "skafferi.config.home",
+  "skafferi.config.model",
+  "skafferi.config.precedence",
+  "skafferi.config.secrets",
+  "skafferi_oda",
+  "skafferi_kassal",
+  "skafferi_fixture",
+]
+forbidden_modules = ["skafferi.config.write", "tomlkit"]

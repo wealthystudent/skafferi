@@ -1,0 +1,48 @@
+[Unit]
+Description=skafferi grocery planning engine
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=skafferi
+Group=skafferi
+Environment=SKAFFERI_HOME=/var/lib/skafferi
+ExecStart=/opt/skafferi/bin/skafferi serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+StateDirectory=skafferi
+StateDirectoryMode=0700
+UMask=0077
+# Optional systemd credentials (uncomment if storing secrets in /etc/skafferi/credentials/
+# instead of /var/lib/skafferi/secrets/):
+# LoadCredential=oda_email:/etc/skafferi/credentials/oda_email
+# LoadCredential=oda_password:/etc/skafferi/credentials/oda_password
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/skafferi
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

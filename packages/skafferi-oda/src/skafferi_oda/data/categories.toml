@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Declarative Oda Norwegian category mapping owned strictly by packages/skafferi-oda (Spec 04 §3.1).
+
+[merchandising_trees]
+names = [
+    "økologisk hos oda",
+    "mathall",
+    "trening",
+    "tilbud",
+    "nyheter",
+    "sesong",
+    "inspirasjon",
+    "faste kupp",
+    "restauranter",
+    "legemidler og helsekost",
+    "andre produkter",
+]
+
+[root_to_dept]
+"fisk og sjømat" = "fish"
+"kylling og kjøtt" = "meat"
+"plantebasert" = "plant_protein"
+"frukt og grønt" = "produce"
+"meieri, ost og egg" = "dairy"
+"pålegg" = "dry_goods"
+"bakeri og konditori" = "bakery"
+"frossent" = "frozen"
+"tørrvarer" = "dry_goods"
+"bakevarer og matlaging" = "dry_goods"
+"bakeingredienser" = "dry_goods"
+"middagstilbehør" = "dry_goods"
+"middager og tilbehør" = "dry_goods"
+"frokost og pålegg" = "dry_goods"
+"frokostblandinger og müsli" = "dry_goods"
+"drikke" = "drinks"
+"snacks og godteri" = "snacks"
+"sjokolade, snacks og godteri" = "snacks"
+"iskrem, dessert og kjeks" = "snacks"
+"hus og hjem" = "household"
+"personlig pleie" = "household"
+"hygiene og skjønnhet" = "household"
+"barn og baby" = "household"
+"baby og barn" = "household"
+"dyremat" = "household"
+"dyr" = "household"
+"blomster og planter" = "household"
+
+[chilled_leaves]
+names = [
+    "pålegg",
+    "kjøttpålegg",
+    "fiskepålegg",
+    "ostepålegg",
+    "salater og pålegg",
+    "fersk pasta",
+    "fersk suppe",
+    "ferske sauser",
+]

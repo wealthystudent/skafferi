@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# Declarative Kassal.app -> canonical EU-14 allergen code mapping (Spec 04 §3.2).
+#
+# Safety rule:
+# - [category_codes] represent a whole EU-14 category declaration and may emit
+#   CONTAINS, MAY_CONTAIN, or FREE (on GTIN-matched lookups).
+# - [constituent_codes] represent a single constituent (e.g. almonds within
+#   tree_nuts, wheat within gluten). They may elevate risk (CONTAINS / MAY_CONTAIN),
+#   but NEVER certify category-wide FREE because undeclared siblings remain unknown.
+
+[levels]
+YES = "contains"
+MAY_CONTAIN = "may_contain"
+NO = "free"
+# UNKNOWN is intentionally omitted: omitted/UNKNOWN claims write no sku_allergen row.
+
+[category_codes]
+# Gluten
+"gluten" = "gluten"
+"glutenholdig_korn" = "gluten"
+"cereals_containing_gluten" = "gluten"
+
+# Crustaceans
+"skalldyr" = "crustaceans"
+"krepsdyr" = "crustaceans"
+"crustaceans" = "crustaceans"
+
+# Eggs
+"egg" = "eggs"
+"eggs" = "eggs"
+
+# Fish
+"fisk" = "fish"
+"fish" = "fish"
+
+# Peanuts
+"peanotter" = "peanuts"
+"peanøtter" = "peanuts"
+"peanuts" = "peanuts"
+"jordnotter" = "peanuts"
+"jordnøtter" = "peanuts"
+
+# Soybeans
+"soya" = "soybeans"
+"soyabønner" = "soybeans"
+"soyabonner" = "soybeans"
+"soy" = "soybeans"
+"soybeans" = "soybeans"
+
+# Milk
+"melk" = "milk"
+"mjolk" = "milk"
+"mjølk" = "milk"
+"milk" = "milk"
+
+# Tree nuts (category-wide declarations only)
+"notter" = "tree_nuts"
+"nøtter" = "tree_nuts"
+"trenotter" = "tree_nuts"
+"trenøtter" = "tree_nuts"
+"tree_nuts" = "tree_nuts"
+"nuts" = "tree_nuts"
+
+# Celery
+"selleri" = "celery"
+"celery" = "celery"
+
+# Mustard
+"sennep" = "mustard"
+"mustard" = "mustard"
+
+# Sesame
+"sesam" = "sesame"
+"sesamfro" = "sesame"
+"sesamfrø" = "sesame"
+"sesame" = "sesame"
+"sesame_seeds" = "sesame"
+
+# Sulphites
+"sulfitt" = "sulphites"
+"sulfitter" = "sulphites"
+"svoveldioksid" = "sulphites"
+"svoveldioksid_og_sulfitter" = "sulphites"
+"svoveldioksid_eller_sulfitter" = "sulphites"
+"sulphites" = "sulphites"
+"sulfites" = "sulphites"
+"sulphur_dioxide" = "sulphites"
+
+# Lupin
+"lupin" = "lupin"
+"lupiner" = "lupin"
+
+# Molluscs
+"blotdyr" = "molluscs"
+"bløtdyr" = "molluscs"
+"molluscs" = "molluscs"
+"mollusks" = "molluscs"
+
+[constituent_codes]
+# Gluten-containing cereal constituents (may elevate risk, never emit FREE)
+"hvete" = "gluten"
+"rug" = "gluten"
+"bygg" = "gluten"
+"havre" = "gluten"
+"spelt" = "gluten"
+"kamut" = "gluten"
+
+# Individual tree nut constituents (may elevate risk, never emit FREE)
+"mandler" = "tree_nuts"
+"hasselnotter" = "tree_nuts"
+"hasselnøtter" = "tree_nuts"
+"valnotter" = "tree_nuts"
+"valnøtter" = "tree_nuts"
+"cashewnotter" = "tree_nuts"
+"cashewnøtter" = "tree_nuts"
+"pekannotter" = "tree_nuts"
+"pekannøtter" = "tree_nuts"
+"paranotter" = "tree_nuts"
+"paranøtter" = "tree_nuts"
+"pistasjnotter" = "tree_nuts"
+"pistasjnøtter" = "tree_nuts"
+"makadamianotter" = "tree_nuts"
+"makadamianøtter" = "tree_nuts"

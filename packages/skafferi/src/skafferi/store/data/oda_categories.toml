@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standalone declarative Oda category mapping for v1-to-v2 SQLite imports.
+# Decoupled from packages/skafferi-oda so skafferi core never imports concrete providers.
+
+[merchandising_trees]
+names = [
+    "økologisk hos oda",
+    "faste kupp",
+    "mathall",
+    "trening",
+    "restauranter",
+    "legemidler og helsekost",
+    "andre produkter",
+]
+
+[root_to_dept]
+"fisk og sjømat" = "fish"
+"kylling og kjøtt" = "meat"
+"plantebasert" = "plant_protein"
+"frukt og grønt" = "produce"
+"meieri, ost og egg" = "dairy"
+"pålegg" = "dairy"
+"bakeri og konditori" = "bakery"
+"frossent" = "frozen"
+"tørrvarer" = "dry_goods"
+"bakevarer og matlaging" = "dry_goods"
+"bakeingredienser" = "dry_goods"
+"frokostblandinger og müsli" = "dry_goods"
+"middager og tilbehør" = "dry_goods"
+"drikke" = "drinks"
+"snacks og godteri" = "snacks"
+"sjokolade, snacks og godteri" = "snacks"
+"iskrem, dessert og kjeks" = "snacks"
+"hus og hjem" = "household"
+"personlig pleie" = "household"
+"hygiene og skjønnhet" = "household"
+"baby og barn" = "household"
+"blomster og planter" = "household"
+"dyr" = "household"
+
+[pack_units]
+bunt = ["count", 1000]
+brett = ["count", 1000]
+rull = ["count", 1000]
+nett = ["count", 1000]
+pose = ["count", 1000]
+boks = ["count", 1000]
+glass = ["count", 1000]
+flaske = ["count", 1000]
+eske = ["count", 1000]
+beger = ["count", 1000]
+kartong = ["count", 1000]

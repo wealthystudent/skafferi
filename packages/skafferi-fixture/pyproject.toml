@@ -1,0 +1,38 @@
+[project]
+name = "skafferi-fixture"
+version = "2.0.0.dev0"
+description = "Offline demo and replay provider for skafferi"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+authors = [{ name = "The skafferi authors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Testing",
+  "Typing :: Typed",
+]
+dependencies = ["skafferi==2.0.0.dev0"]
+
+[project.urls]
+Homepage = "https://github.com/wealthystudent/skafferi"
+Source = "https://github.com/wealthystudent/skafferi"
+Issues = "https://github.com/wealthystudent/skafferi/issues"
+Changelog = "https://github.com/wealthystudent/skafferi/blob/main/CHANGELOG.md"
+
+[project.entry-points."skafferi.providers"]
+fixture = "skafferi_fixture:provider"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skafferi_fixture"]
