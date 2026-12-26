@@ -1,0 +1,33 @@
+name: Store provider proposal
+description: Propose or volunteer to build a provider package for another grocery store
+labels: [enhancement, provider]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        skafferi core is store-agnostic. Use this template to propose a new store provider (see `docs/PROVIDERS.md`).
+        Do not include credentials, tokens, or personal order data.
+  - type: input
+    id: store_name
+    attributes:
+      label: Grocery store & country
+      placeholder: e.g., Picnic (NL/DE), Ocado (UK), Mathem (SE), Meny (NO)
+    validations:
+      required: true
+  - type: dropdown
+    id: api_type
+    attributes:
+      label: Official API or MCP availability
+      options:
+        - Official public API or OAuth MCP server
+        - Receipt / export files only
+        - Unknown / needs research
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Notes & capabilities
+      description: Links to official developer docs, supported features (catalog, cart, slots, order history), and whether you'd like to help build it.
+    validations:
+      required: true

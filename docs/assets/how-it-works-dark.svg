@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" role="img" aria-labelledby="title desc">
+  <title id="title">How skafferi works</title>
+  <desc id="desc">Your AI assistant talks to the skafferi core over scoped MCP. The core is deterministic Python and SQLite: burn rates and pantry, an EU-14 allergen gate, human edits that always win, calendar and alerts. Spending caps, the kill switch and hard rules are CLI-only and unreachable over MCP. The core syncs a cart to any store through pluggable providers and never checks out. Delivered orders and your edits feed back into the core.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+    .title { font-size: 15.5px; font-weight: 700; }
+    .sub   { font-size: 10.5px; fill: #9198a1; }
+    .name  { font-size: 11px; font-weight: 600; }
+    .lead  { font-size: 12.5px; font-weight: 700; }
+    .note  { font-size: 10px; fill: #9198a1; }
+    .mono  { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; }
+    .mid   { text-anchor: middle; }
+    .end   { text-anchor: end; }
+    .t-acc { fill: #6ee7b7; }
+    .t-amb { fill: #fbbf24; }
+
+    .card  { fill: #161b22; stroke: #30363d; }
+    .core  { fill: #131c1f; stroke: #10b981; stroke-width: 1.5; }
+    .halo  { fill: #10b981; opacity: .10; }
+    .inset { fill: #0d1117; stroke: #30363d; }
+    .tint  { fill: #10271f; stroke: #1d5c46; }
+    .open  { fill: none; stroke: #10b981; stroke-dasharray: 4 4; }
+    .guard { fill: #2a2113; stroke: #7a5512; }
+    .fence { stroke: #f59e0b; stroke-width: 1.25; stroke-dasharray: 4 4; }
+
+    .icon  { fill: none; stroke: #10b981; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .amber { stroke: #f59e0b; }
+    .quiet { stroke: #9198a1; }
+    .skel  { stroke: #3d444d; stroke-width: 3; stroke-linecap: round; }
+
+    .flow  { fill: none; stroke: #10b981; stroke-width: 1.5; stroke-linecap: round; stroke-dasharray: 3 6; animation: flow 1.2s linear infinite; }
+    .tip   { fill: none; stroke: #10b981; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .dot   { fill: #10b981; }
+    .glow  { fill: #10b981; opacity: .22; }
+    .still { display: none; }
+    @keyframes flow { to { stroke-dashoffset: -18; } }
+    @media (prefers-reduced-motion: reduce) {
+      .flow { animation: none; }
+      .moving { display: none; }
+      .still { display: inline; }
+    }
+  </style>
+
+  <!-- Flows sit below the cards, so the dots slide out from under one card and in under the next -->
+  <g id="flows">
+    <path class="flow" d="M226 146 H307"/>
+    <path class="flow" d="M320 178 H239"/>
+    <g class="moving">
+      <circle class="glow" cx="273" cy="146" r="6.5"/><circle class="dot" cx="273" cy="146" r="3"/>
+      <animateMotion dur="2.8s" begin="-1.3s" repeatCount="indefinite" path="M-47 0 H47"/>
+    </g>
+    <g class="moving">
+      <circle class="glow" cx="273" cy="178" r="6.5"/><circle class="dot" cx="273" cy="178" r="3"/>
+      <animateMotion dur="2.8s" begin="-2.2s" repeatCount="indefinite" path="M47 0 H-47"/>
+    </g>
+    <g class="still"><circle class="glow" cx="273" cy="146" r="6.5"/><circle class="dot" cx="273" cy="146" r="3"/></g><g class="still"><circle class="glow" cx="273" cy="178" r="6.5"/><circle class="dot" cx="273" cy="178" r="3"/></g>
+    <path class="tip" d="M302 141.5 L307 146 L302 150.5"/>
+    <path class="tip" d="M244 173.5 L239 178 L244 182.5"/>
+    <text class="note mid t-acc" x="273" y="165.5" font-weight="600">MCP</text>
+
+    <path class="flow" d="M640 146 H721"/>
+    <path class="flow" d="M734 178 H653"/>
+    <g class="moving">
+      <circle class="glow" cx="687" cy="146" r="6.5"/><circle class="dot" cx="687" cy="146" r="3"/>
+      <animateMotion dur="2.8s" begin="-1.3s" repeatCount="indefinite" path="M-47 0 H47"/>
+    </g>
+    <g class="moving">
+      <circle class="glow" cx="687" cy="178" r="6.5"/><circle class="dot" cx="687" cy="178" r="3"/>
+      <animateMotion dur="2.8s" begin="-2.2s" repeatCount="indefinite" path="M47 0 H-47"/>
+    </g>
+    <g class="still"><circle class="glow" cx="687" cy="146" r="6.5"/><circle class="dot" cx="687" cy="146" r="3"/></g><g class="still"><circle class="glow" cx="687" cy="178" r="6.5"/><circle class="dot" cx="687" cy="178" r="3"/></g>
+    <path class="tip" d="M716 141.5 L721 146 L716 150.5"/>
+    <path class="tip" d="M658 173.5 L653 178 L658 182.5"/>
+    <text class="note mid t-acc" x="687" y="165.5" font-weight="600">Provider API</text>
+
+    <path class="flow" d="M835 306 V318 C835 410 480 410 480 327"/>
+    <g class="moving">
+      <circle class="glow" cx="657.5" cy="388" r="6.5"/><circle class="dot" cx="657.5" cy="388" r="3"/>
+      <animateMotion dur="5.5s" begin="-2.6s" repeatCount="indefinite" path="M177.5 -82 V-70 C177.5 22 -177.5 22 -177.5 -61"/>
+    </g>
+    <g class="still"><circle class="glow" cx="657.5" cy="388" r="6.5"/><circle class="dot" cx="657.5" cy="388" r="3"/></g>
+    <path class="tip" d="M475 332 L480 326.5 L485 332"/>
+  </g>
+
+  <g id="feedback">
+    <text class="name" x="850" y="339">Delivered orders</text>
+    <text class="name" x="850" y="354">&amp; your edits</text>
+    <text class="name t-acc end" x="463" y="344">Closed-loop learning</text>
+    <text class="note end" x="463" y="359">every order sharpens the next plan</text>
+  </g>
+
+  <g id="assistant">
+    <rect class="card" x="16" y="16" width="218" height="296" rx="14"/>
+    <text class="title" x="30" y="44">Your AI Assistant</text>
+    <g class="icon" transform="translate(202 30) scale(1.3)"><path d="M1.5 2h11v8H6.2L3.5 12.6V10h-2zM4.3 5h5.4M4.3 7.2h3.4"/></g>
+    <text class="sub" x="30" y="62">T3 Code · Claude · Cursor · Any MCP</text>
+
+    <rect class="tint" x="54" y="78" width="166" height="30" rx="10"/>
+    <text class="name mid" x="137" y="97">Plan 4 dinners, swap Thu</text>
+
+    <rect class="inset" x="30" y="118" width="190" height="134" rx="10"/>
+    <text class="name" x="42" y="142">Visual Week &amp; Cart Cards</text>
+
+    <rect class="card" x="42" y="156" width="38.5" height="42" rx="6"/>
+    <text class="note mid" x="61.25" y="170">Mon</text>
+    <circle class="icon quiet" cx="61.25" cy="184" r="6.5"/><circle class="icon quiet" cx="61.25" cy="184" r="2.5"/>
+    <rect class="card" x="84.5" y="156" width="38.5" height="42" rx="6"/>
+    <text class="note mid" x="103.75" y="170">Tue</text>
+    <circle class="icon quiet" cx="103.75" cy="184" r="6.5"/><circle class="icon quiet" cx="103.75" cy="184" r="2.5"/>
+    <rect class="card" x="127" y="156" width="38.5" height="42" rx="6"/>
+    <text class="note mid" x="146.25" y="170">Wed</text>
+    <circle class="icon quiet" cx="146.25" cy="184" r="6.5"/><circle class="icon quiet" cx="146.25" cy="184" r="2.5"/>
+    <rect class="tint" x="169.5" y="156" width="38.5" height="42" rx="6"/>
+    <text class="note mid t-acc" x="188.75" y="170">Thu</text>
+    <path class="icon" d="M182 181.5h13l-3-3M195 187h-13l3 3"/>
+    <rect class="card" x="42" y="206" width="166" height="34" rx="6"/>
+    <g class="icon" transform="translate(53 216.5)"><path d="M.8 1.8h1.9l1.7 6.8h6.4l1.4-4.8H3.2"/><circle cx="5.2" cy="11.5" r=".9"/><circle cx="10" cy="11.5" r=".9"/></g>
+    <path class="skel" d="M80 219h62M80 228h40"/>
+    <path class="icon" d="M185 223l4 4 7-8"/>
+
+    <rect class="tint" x="30" y="266" width="190" height="30" rx="15"/>
+    <text class="note mid t-acc" x="125" y="284.5" font-weight="600">Scoped MCP (read / chat / plan)</text>
+  </g>
+
+  <g id="core">
+    <rect class="halo" x="307" y="5" width="346" height="318" rx="19"/>
+    <rect class="core" x="312" y="10" width="336" height="308" rx="15"/>
+    <text class="title" x="326" y="44">skafferi Core</text>
+    <g class="icon" transform="translate(616 29) scale(1.3)"><path d="M3.5 1.2h7v2.3h-7zM3.5 3.5C2.4 4.2 2 5 2 6v5.2c0 1 .6 1.6 1.6 1.6h6.8c1 0 1.6-.6 1.6-1.6V6c0-1-.4-1.8-1.5-2.5M2 7.6h10"/></g>
+    <text class="sub" x="326" y="62">Deterministic Python · SQLite · Local-first</text>
+
+    <rect class="inset" x="326" y="78" width="150" height="56" rx="9"/>
+    <g class="icon" transform="translate(335 91)"><path d="M1 12.5h12M2 9l3.5-3.5 2.5 2L12.5 2.5M9.5 2.5h3v3"/></g>
+    <text class="name" x="354" y="102">Burn Rates &amp; Pantry</text>
+    <text class="note" x="354" y="119">tracks what you use</text>
+
+    <rect class="inset" x="484" y="78" width="150" height="56" rx="9"/>
+    <g class="icon" transform="translate(493 91)"><path d="M7 1l5 1.8v3.7c0 3-2 5.3-5 6.5-3-1.2-5-3.5-5-6.5V2.8zM4.8 6.9l1.6 1.6 2.9-3"/></g>
+    <text class="name" x="512" y="102">EU-14 Allergen Gate</text>
+    <text class="note" x="512" y="119">fails safe on unknowns</text>
+
+    <rect class="inset" x="326" y="142" width="150" height="56" rx="9"/>
+    <g class="icon" transform="translate(335 155)"><path d="M9.2 2.2l2.6 2.6L4.6 12 1.5 12.5 2 9.4zM7.6 3.8l2.6 2.6"/></g>
+    <text class="name" x="354" y="166">Human Edits Win</text>
+    <text class="note" x="354" y="183">never overwrites you</text>
+
+    <rect class="inset" x="484" y="142" width="150" height="56" rx="9"/>
+    <g class="icon" transform="translate(493 155)"><path d="M1.5 3h11v9.5h-11zM1.5 6h11M4.5 1.2v2.6M9.5 1.2v2.6"/></g>
+    <text class="name" x="512" y="166">Calendar &amp; Alerts</text>
+    <text class="note" x="512" y="183">ICS/CalDAV · webhooks</text>
+
+    <path class="fence" d="M326 218H412M548 218H634"/>
+    <text class="note mid t-amb" x="480" y="221.5" font-weight="600">Unreachable over MCP</text>
+
+    <rect class="guard" x="326" y="236" width="308" height="66" rx="10"/>
+    <g class="icon amber">
+      <rect x="342" y="266" width="22" height="17" rx="3.5"/>
+      <path d="M346.5 266v-5.5a6.5 6.5 0 0 1 13 0v5.5M353 273v3.5"/>
+    </g>
+    <text class="lead t-amb" x="380" y="264">CLI-Only Trust Boundary</text>
+    <text class="sub" x="380" y="283">Spending Caps · Kill Switch · Allergen Trust</text>
+  </g>
+
+  <g id="stores">
+    <rect class="card" x="726" y="16" width="218" height="296" rx="14"/>
+    <text class="title" x="740" y="44">Any Grocery Store</text>
+    <g class="icon" transform="translate(912 29) scale(1.3)"><path d="M2 6v6.5h10V6M1.2 5l1.3-3.5h9L12.8 5c0 1.6-2.9 1.6-2.9 0 0 1.6-2.9 1.6-2.9 0 0 1.6-2.9 1.6-2.9 0 0 1.6-2.9 1.6-2.9 0zM5.5 12.5V9h3v3.5"/></g>
+    <text class="sub" x="740" y="62">Pluggable Store Providers</text>
+
+    <rect class="inset" x="740" y="78" width="190" height="44" rx="9"/>
+    <g class="icon quiet" transform="translate(752 93)"><path d="M7 1.2l5.3 2.9v5.8L7 12.8 1.7 9.9V4.1zM1.7 4.1L7 7l5.3-2.9M7 7v5.8"/></g>
+    <text class="mono" x="777" y="97">skafferi-fixture</text>
+    <text class="note" x="777" y="112">offline demo</text>
+
+    <rect class="inset" x="740" y="130" width="190" height="44" rx="9"/>
+    <g class="icon quiet" transform="translate(752 145)"><path d="M.8 1.8h1.9l1.7 6.8h6.4l1.4-4.8H3.2"/><circle cx="5.2" cy="11.5" r=".9"/><circle cx="10" cy="11.5" r=".9"/></g>
+    <text class="mono" x="777" y="149">skafferi-oda</text>
+    <text class="note" x="777" y="164">Oda · Norway</text>
+
+    <rect class="open" x="740" y="182" width="190" height="44" rx="9"/>
+    <g class="icon" transform="translate(752 197)"><path d="M7 2v10M2 7h10"/></g>
+    <text class="name t-acc" x="777" y="201">Your Store Provider</text>
+    <text class="note" x="777" y="216">bring any store</text>
+
+    <rect class="tint" x="740" y="244" width="190" height="52" rx="10"/>
+    <text class="name mid t-acc" x="835" y="265">Syncs Cart · Never Checks Out</text>
+    <g class="icon" transform="translate(767 273.5)"><path d="M7 1l5 1.8v3.7c0 3-2 5.3-5 6.5-3-1.2-5-3.5-5-6.5V2.8zM4.8 6.9l1.6 1.6 2.9-3"/></g>
+    <text class="note" x="787" y="284">You always review &amp; pay</text>
+  </g>
+</svg>

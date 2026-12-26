@@ -258,7 +258,10 @@ async def apply_cart(
 
         active_sku_ids = sorted({sku_id for (sku_id, _grp), qty in proj_by_key.items() if qty > 0})
         delta_sku_ids = sorted({d.sku_id for d in deltas})
-        check_sku_ids = sorted(set(active_sku_ids) | set(delta_sku_ids))
+        owned_sku_ids = sorted(
+            {sku_id for (sku_id, _grp), qty in target_ownership.items() if qty > 0}
+        )
+        check_sku_ids = sorted(set(active_sku_ids) | set(delta_sku_ids) | set(owned_sku_ids))
 
         fresh_quotes = await ctx.gateway.check_availability_and_prices(
             plan.store_key, check_sku_ids

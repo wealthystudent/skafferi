@@ -2,10 +2,13 @@
 
 """Offline in-memory fixture provider implementing all skafferi store protocols."""
 
+import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
@@ -411,6 +414,7 @@ class FixtureCart:
         clock: Clock,
         faults: FaultConfig,
         delivery_fee: Money | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self._products = products
         self._recipes = recipes
@@ -418,8 +422,99 @@ class FixtureCart:
         self._clock = clock
         self._faults = faults
         self._delivery_fee = delivery_fee if delivery_fee is not None else Money(4900, currency)
+        self._state_path = state_path
         self._loose: dict[str, int] = {}
         self._groups: dict[tuple[Literal["recipe", "dinner_list"], str], _MutableCartGroup] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        raw_loose = raw.get("loose")
+        loose: dict[str, int] = (
+            {
+                ref: qty
+                for ref, qty in raw_loose.items()
+                if isinstance(ref, str)
+                and isinstance(qty, int)
+                and not isinstance(qty, bool)
+                and qty > 0
+            }
+            if isinstance(raw_loose, dict)
+            else {}
+        )
+        groups: dict[tuple[Literal["recipe", "dinner_list"], str], _MutableCartGroup] = {}
+        raw_groups = raw.get("groups")
+        if isinstance(raw_groups, list):
+            for item in raw_groups:
+                if not isinstance(item, dict):
+                    continue
+                gkind = item.get("group_kind")
+                gref = item.get("group_ref")
+                if gkind not in ("recipe", "dinner_list") or not isinstance(gref, str):
+                    continue
+                kind_lit: Literal["recipe", "dinner_list"] = (
+                    "recipe" if gkind == "recipe" else "dinner_list"
+                )
+                raw_portions = item.get("portions")
+                portions = Decimal(raw_portions) if isinstance(raw_portions, str) else None
+                raw_lines = item.get("lines")
+                lines: dict[str, int] = (
+                    {
+                        ref: qty
+                        for ref, qty in raw_lines.items()
+                        if isinstance(ref, str)
+                        and isinstance(qty, int)
+                        and not isinstance(qty, bool)
+                        and qty > 0
+                    }
+                    if isinstance(raw_lines, dict)
+                    else {}
+                )
+                if lines:
+                    groups[(kind_lit, gref)] = _MutableCartGroup(
+                        group_kind=kind_lit,
+                        group_ref=gref,
+                        title=self._group_title(kind_lit, gref),
+                        portions=portions,
+                        lines=lines,
+                    )
+        self._loose = loose
+        self._groups = groups
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {
+            "loose": dict(sorted(self._loose.items())),
+            "groups": [
+                {
+                    "group_kind": grp.group_kind,
+                    "group_ref": grp.group_ref,
+                    "portions": str(grp.portions) if grp.portions is not None else None,
+                    "lines": dict(sorted(grp.lines.items())),
+                }
+                for _key, grp in sorted(self._groups.items())
+                if grp.lines
+            ],
+        }
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._state_path.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, sort_keys=True)
+                fh.write("\n")
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.replace(tmp, self._state_path)
 
     def _product_meta(self, ref: str) -> tuple[str, Money | None]:
         prod = self._products.get(ref)
@@ -565,6 +660,7 @@ class FixtureCart:
     async def read_cart(self) -> ProviderCart:
         now = self._clock.now()
         self._faults.check("read_cart", now=now)
+        self._load_state()
         return self._build_cart(now)
 
     async def set_line(
@@ -579,6 +675,7 @@ class FixtureCart:
     ) -> ProviderCart:
         now = self._clock.now()
         self._faults.check("set_line", now=now)
+        self._load_state()
         target = CartLineTarget(
             ref=ref,
             target_quantity_milli=target_quantity_milli,
@@ -587,11 +684,13 @@ class FixtureCart:
             from_list_ref=from_list_ref,
         )
         self._apply_target(target)
+        self._save_state()
         return self._build_cart(now)
 
     async def set_lines(self, targets: Sequence[CartLineTarget], /) -> ProviderCart:
         now = self._clock.now()
         self._faults.check("set_lines", now=now)
+        self._load_state()
         for target in targets:
             self._validate_target_qty(target.target_quantity_milli)
             if target.from_recipe_ref is not None and target.from_list_ref is not None:
@@ -599,16 +698,20 @@ class FixtureCart:
         fail_after = self._faults.partial_write_fail_after
         for idx, target in enumerate(targets):
             if fail_after is not None and idx >= fail_after:
+                self._save_state()
                 raise ProviderTransientError(
                     f"Injected partial write failure after {idx} cart targets"
                 )
             self._apply_target(target)
+        self._save_state()
         return self._build_cart(now)
 
     async def remove_recipe_group(self, recipe_ref: str, /) -> ProviderCart:
         now = self._clock.now()
         self._faults.check("remove_recipe_group", now=now)
+        self._load_state()
         self._groups.pop(("recipe", recipe_ref), None)
+        self._save_state()
         return self._build_cart(now)
 
 
@@ -1027,12 +1130,15 @@ class FixtureProviderFactory:
         history = FixtureHistory(
             dataset.orders, currency=dataset.currency, clock=ctx.clock, faults=faults
         )
+        raw_state_path = ctx.config.get("fixture_cart_state_path")
+        cart_state_path = raw_state_path if isinstance(raw_state_path, Path) else None
         cart = FixtureCart(
             products_by_ref,
             recipes_by_ref,
             currency=dataset.currency,
             clock=ctx.clock,
             faults=faults,
+            state_path=cart_state_path,
         )
         recipes = FixtureRecipes(recipes_by_ref, clock=ctx.clock, faults=faults)
         dinner_pages = FixtureDinnerPages(clock=ctx.clock, faults=faults)

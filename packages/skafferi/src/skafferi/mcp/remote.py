@@ -143,7 +143,7 @@ async def forward_jsonrpc_line(
             lane="interactive",
         )
     except TransportError as exc:
-        return [_jsonrpc_error_frame(req_id, str(exc))]
+        return [_jsonrpc_error_frame(req_id, f"Remote transport error ({type(exc).__name__})")]
 
     if resp.status_code == 202 or not resp.body.strip():
         return []
@@ -152,7 +152,7 @@ async def forward_jsonrpc_line(
     body_text = resp.body.decode("utf-8", errors="replace").strip()
 
     if resp.status_code >= 400:
-        return [_jsonrpc_error_frame(req_id, f"Remote HTTP {resp.status_code}: {body_text[:200]}")]
+        return [_jsonrpc_error_frame(req_id, f"Remote HTTP {resp.status_code}")]
 
     if ctype == "application/json":
         return [body_text]

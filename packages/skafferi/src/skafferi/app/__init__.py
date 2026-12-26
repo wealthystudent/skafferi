@@ -131,6 +131,7 @@ def _quota_for(config: AppConfig, budget_key: str, default: BudgetQuota) -> Budg
 
 def _build_primary_provider(
     *,
+    home: Home,
     config: AppConfig,
     db: Database,
     clock: Clock,
@@ -173,17 +174,20 @@ def _build_primary_provider(
         if store_name == "oda"
         else ()
     )
+    provider_config: dict[str, object] = {
+        "capability_probe_gate": make_capability_probe_gate(
+            db, household_id=config.household.id, store_key=desc.store_key
+        ),
+    }
+    if store_name == "fixture":
+        provider_config["fixture_cart_state_path"] = home.root / "fixture_cart.json"
     ctx = ProviderContext(
         store_key=desc.store_key,
         transport=transport,
         clock=clock,
         timezone=tz,
         secrets=secrets.scoped(allowed_secrets),
-        config={
-            "capability_probe_gate": make_capability_probe_gate(
-                db, household_id=config.household.id, store_key=desc.store_key
-            ),
-        },
+        config=provider_config,
         household_currency=config.household.currency,
     )
     return factory(ctx)
@@ -388,7 +392,7 @@ def open_services(
     services: ServiceContainer | None = None
     try:
         provider = _build_primary_provider(
-            config=config, db=db, clock=eff_clock, tz=tz, secrets=secrets
+            home=home, config=config, db=db, clock=eff_clock, tz=tz, secrets=secrets
         )
         enricher = _build_optional_kassal_enricher(
             config=config, db=db, clock=eff_clock, tz=tz, secrets=secrets

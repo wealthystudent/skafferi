@@ -2037,7 +2037,7 @@ class CartService:
             raise ServiceError("slots.unavailable", "Provider does not support delivery slots")
         slots_api = self._provider.slots
 
-        async def _run(now: datetime, on: date, _limits: object) -> dict[str, object]:
+        async def _run(now: datetime, on: date, limits: LimitsSnapshot) -> dict[str, object]:
             picker = await slots_api.list_slots()
             if picker.is_unattended_selected is not None:
                 upsert_household_setting(
@@ -2117,6 +2117,42 @@ class CartService:
                 cheapest = [s for s in available if s.is_cheapest]
                 chosen = cheapest[0] if cheapest else available[0]
 
+            ceiling = limits.max_cart_amount
+            if ceiling is None:
+                raise ServiceError(
+                    "limits.max_cart_amount_unconfigured",
+                    "Spending ceiling max_cart_amount must be configured before reserving a slot",
+                )
+            if chosen.price.currency != ceiling.currency:
+                raise ServiceError(
+                    "limits.currency_mismatch",
+                    f"Slot currency {chosen.price.currency} does not match ceiling currency "
+                    f"{ceiling.currency}",
+                )
+            cart_subtotal_minor = 0
+            if self._provider is not None and self._provider.cart is not None:
+                live_cart = await self._provider.cart.read_cart()
+                for line in live_cart.lines:
+                    if line.quantity_milli <= 0:
+                        continue
+                    if line.unit_price is None or line.unit_price.currency != ceiling.currency:
+                        raise ServiceError(
+                            "limits.unpriced_cart_line",
+                            "Cannot verify spending ceiling for slot reservation with unpriced "
+                            "or mismatched-currency cart lines",
+                        )
+                    cart_subtotal_minor += (
+                        line.unit_price.amount_minor * line.quantity_milli + 999
+                    ) // 1000
+            projected_total_minor = cart_subtotal_minor + chosen.price.amount_minor
+            if projected_total_minor > ceiling.amount_minor:
+                raise ServiceError(
+                    "limits.max_cart_amount_exceeded",
+                    f"Reserving slot {chosen.slot_ref!r} would bring projected cart total "
+                    f"({projected_total_minor} {ceiling.currency} minor) above ceiling "
+                    f"({ceiling.amount_minor} {ceiling.currency} minor)",
+                )
+
             eff_unattended = (
                 unattended
                 if unattended is not None
@@ -2159,7 +2195,7 @@ class CartService:
             raise ServiceError("amend.unavailable", "Provider does not support Amend")
         amend_api = self._provider.amend
 
-        async def _run(now: datetime, on: date, _limits: object) -> dict[str, object]:
+        async def _run(now: datetime, on: date, limits: LimitsSnapshot) -> dict[str, object]:
             order_row = self._db.connection.execute(
                 SQL_PURCHASE_EVENT_GET_BY_REF,
                 (str(self.household_id), str(self._store_key), external_ref),

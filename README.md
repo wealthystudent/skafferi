@@ -1,43 +1,49 @@
+<div align="center">
+
 # skafferi
 
-skafferi plans a household's weekly groceries. It tracks what you use, what is in the cupboard, your budget and your allergen rules, and keeps a store cart in sync. Deterministic Python does the planning. An AI assistant of your choice talks to it over [MCP](https://modelcontextprotocol.io) to pick dinners and answer questions.
+**Self-hosted, deterministic grocery planning for one household — driven by any AI assistant over MCP.**
 
-It never checks out or pays. You always place the order yourself.
+[![CI](https://github.com/wealthystudent/skafferi/actions/workflows/ci.yml/badge.svg)](https://github.com/wealthystudent/skafferi/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat)](https://www.python.org/downloads/)
+[![MCP Compatible](https://img.shields.io/badge/MCP-compatible-10b981?style=flat)](https://modelcontextprotocol.io)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat)](LICENSE)
 
-## Who it is for
+[Why skafferi](#why-skafferi) · [Quickstart](#try-it-offline-in-60-seconds) · [Connect AI](#connect-any-ai-assistant-mcp) · [T3 + Oda Setup](#opinionated-setup-t3-code--oda) · [Store Providers](#store-providers) · [Safety](#allergen-safety)
 
-Self hosters who are comfortable with a terminal, run their own AI assistant, and want help with the weekly shop. Today it is built around Norwegian online grocery (Oda) and Norwegian or English text.
+<br>
 
-## Status
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/how-it-works-light.svg">
+  <img src="docs/assets/how-it-works-light.svg" alt="How skafferi works: AI assistant over scoped MCP to deterministic local Python and SQLite core with CLI-only guardrails, syncing to pluggable store providers without ever checking out" width="100%">
+</picture>
 
-Alpha. One maintainer, no stable release, and the database schema and config may change without a migration path. Expect rough edges.
+</div>
 
-## Stores
+---
 
-| Package | What it does |
-|---|---|
-| `skafferi` | Core engine, SQLite store, CLI and MCP server. No store client. |
-| `skafferi-fixture` | Offline store with synthetic data. Good for trying it out and for tests. |
-| `skafferi-oda` | [Oda](https://oda.com) store provider. **Unofficial**, see below. |
-| `skafferi-kassal` | Optional EU-14 allergen and barcode data from [Kassal.app](https://kassal.app). Needs your own API key. |
+`skafferi` tracks what your household actually eats, what is left in the cupboard, your budget, and your allergen rules — and keeps your grocery cart in sync. Deterministic Python does the planning; your favorite AI assistant chats with it over [MCP](https://modelcontextprotocol.io) to pick dinners, read fridge photos, and answer questions.
 
-**About the Oda provider.** Oda now offers an [official MCP server](https://oda.com/mcp) with [developer terms](https://oda.com/no-en/legal/mcp-developer-terms/). `skafferi-oda` has not yet been migrated to that interface. It still logs in with your Oda email and password through the unofficial web API behind the Oda website. Automated access via the private web API may violate Oda's website terms and can break whenever Oda changes its site. Use it at your own risk.
+**It never checks out or pays. You always review and place the order yourself.**
 
-## Requirements
+> **Status:** Alpha. One maintainer, no stable release yet, and the database schema or config may still change without a migration path.
 
-- Linux or macOS
-- Python 3.12 or newer
-- [uv](https://docs.astral.sh/uv/) for development, or plain `pip`
-- Docker, if you want to run it in a container
+## Why skafferi?
 
-## Quickstart (offline demo)
+- **Deterministic math, conversational UI** — Pure Python and SQLite compute burn rates, stock decay, budget headroom, and cart diffs reproducibly (zero LLM in the planning math). Your AI handles what LLMs are good at: choosing meals, adapting recipes, and chatting with the household.
+- **Your edits always win** — Remove an item or change a quantity in your store's app and `skafferi` remembers (`cart_baseline`). Sync only adjusts its own past additions, never yours.
+- **Guardrails the AI can't touch** — Spending ceilings, the kill switch, scoped MCP tokens, allergen trust, and relaxing or closing hard allergen rules live in `config.toml` and the local CLI. They are structurally unreachable over MCP.
+- **Store-agnostic & local-first** — Core never imports a store provider package. Plug in a store provider, optional allergen enrichers, standard ICS/CalDAV calendars, and webhook push alerts (`ntfy` or Home Assistant). One SQLite file, with automatic daily WAL-safe backups when running `skafferi serve`.
 
-This uses the fixture store with synthetic data, so no store account or network is needed. skafferi is not on PyPI yet, so install from a checkout.
+## Try it offline in 60 seconds
+
+Requires **Linux or macOS** and **Python 3.12+** (or [uv](https://docs.astral.sh/uv/)). No store account or network access is required after installation. `--demo` seeds 40 weeks of synthetic order history, recipes, four planned dinners, and a synced cart using the offline fixture store.
 
 ```bash
 git clone https://github.com/wealthystudent/skafferi
 cd skafferi
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/pip install ./packages/skafferi ./packages/skafferi-fixture
 
 export SKAFFERI_HOME="$PWD/skafferi-home"
@@ -48,26 +54,11 @@ export SKAFFERI_HOME="$PWD/skafferi-home"
 .venv/bin/skafferi card cart_summary
 ```
 
-`--demo` seeds 40 weeks of synthetic order history, recipes, four planned dinners, and a synced cart so every command and MCP tool works immediately. Omit `--demo` if you want an empty database.
+*(Omit `--demo` if you want an empty database. UI labels follow `--locale`; the synthetic fixture catalog uses Norwegian product and recipe names.)*
 
-## Setup for your own household (Oda)
+## Connect any AI assistant (MCP)
 
-```bash
-.venv/bin/pip install ./packages/skafferi ./packages/skafferi-oda
-export SKAFFERI_HOME="$HOME/.local/state/skafferi"
-.venv/bin/skafferi init --store oda --locale nb --currency NOK
-.venv/bin/skafferi auth set oda_email
-.venv/bin/skafferi auth set oda_password
-.venv/bin/skafferi limits set max_cart_amount 3500.00
-.venv/bin/skafferi preflight
-.venv/bin/skafferi run poll_tick
-```
-
-skafferi runs standalone with no Home Assistant dependency. Calendars use standard ICS or CalDAV feeds, and push notifications are optional via webhook (`ntfy` or Home Assistant webhook) or Home Assistant notify. Daily WAL-safe SQLite backups are written automatically to `$SKAFFERI_HOME/backups/`.
-
-## Use it from an AI assistant (MCP over stdio)
-
-Point your MCP client at the `skafferi` command. Most clients take a config like this:
+Point any MCP client (T3 Code, Claude, Cursor, etc.) at `skafferi mcp stdio`:
 
 ```json
 {
@@ -81,65 +72,88 @@ Point your MCP client at the `skafferi` command. Most clients take a config like
 }
 ```
 
-Pick the smallest scope that does the job:
+Give each client or scheduled job the smallest scope it needs:
 
-| Scope | For |
+| Scope | Tools | Best for |
+|---|---:|---|
+| `mcp_read` | 12 | Strictly read-only inspection (cart, dinners, situation, search) |
+| `mcp_default` | 16 | Everyday chat: swap/edit dinners, edit cart lines, update pantry, record rules |
+| `mcp_plan` | 17 | Scheduled weekly dinner planning job |
+| `mcp_retro` | 9 | Scheduled weekly retrospective (no cart access) |
+| `mcp_chat` | 32 | Full household assistant (adds fridge-photo stock check, inbox, open orders, lessons) |
+| `mcp_full` | 34 | Everything above |
+
+No scope can change spending caps, toggle the kill switch, manage tokens, grant allergen trust, or relax/close hard allergen rules (MCP can still add or tighten household rules). Ready-to-use assistant prompts are included in [`examples/prompts/`](examples/prompts/) ([English](examples/prompts/household-assistant.en.md) · [Norwegian](examples/prompts/household-assistant.nb.md)).
+
+For always-on servers or remote clients, `skafferi serve` runs the background scheduler, daily backups, and the same MCP tools over Streamable HTTP with scoped bearer tokens. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+## Opinionated setup: T3 Code + Oda
+
+`skafferi` works with any MCP client and any store provider. If you want an approachable, real-world household setup you can copy directly, see the **[T3 Code + skafferi Setup Guide](docs/T3-SETUP.md)**:
+
+- **One dedicated T3 Code project** (a separate folder with `AGENTS.md` copied from [`examples/prompts/`](examples/prompts/)) — keeps household grocery chats cleanly separated from coding projects.
+- **Visual inline cards & one-tap questions** — week plans, recipes, swap pickers, stock checks, and cart summaries rendered cleanly right inside chat.
+- **Fridge-photo stock check** — snap photos of your fridge/pantry before cutoff and confirm items in two quick steps.
+- **Three quiet weekly schedules** — weekly dinner plan, pre-cutoff reminder, and post-delivery retro that stay silent whenever nothing needs your attention.
+- **Hardened local Docker Compose** — runs `skafferi serve` on loopback with scoped bearer tokens and `docker compose exec -T` bridging.
+
+## Store providers
+
+The `skafferi` core never imports a store provider package (enforced by `import-linter`). Stores and enrichers plug in as separate packages via the `skafferi.providers` entry point:
+
+| Package | Role |
 |---|---|
-| `mcp_read` | Read only. Cart, dinners, situation, search. No writes. |
-| `mcp_default` | Everyday use. 15 tools to plan dinners, edit the cart and record household rules. |
-| `mcp_plan` | A scheduled weekly planning job. |
-| `mcp_retro` | A scheduled weekly review job. No cart access. |
-| `mcp_chat` | A full household chat assistant. |
-| `mcp_full` | Everything above. |
+| `skafferi` | Core planning engine, SQLite store, CLI, HTML cards, and MCP server. |
+| `skafferi-fixture` | Offline store with synthetic data for demos, replay benchmarks, and tests. |
+| `skafferi-oda` | [Oda](https://oda.com) (Norway) store provider. **Unofficial web API** — see below. |
+| `skafferi-kassal` | Optional EU-14 allergen & GTIN enricher via [Kassal.app](https://kassal.app) (needs your own API key). |
 
-No scope can change spending limits, the kill switch, tokens, allergen trust or hard allergen rules. Those are local CLI only. [`examples/prompts/household-assistant.nb.md`](examples/prompts/household-assistant.nb.md) is an example assistant prompt (Norwegian).
+Want to connect another online grocer (Picnic, Ocado, Mathem, Meny, REMA, Instacart, etc.)? See **[Building a Store Provider](docs/PROVIDERS.md)** or open a [Store Provider proposal](https://github.com/wealthystudent/skafferi/issues/new?template=store_provider.yml).
 
-For remote clients, `skafferi serve` runs the same tools over Streamable HTTP with scoped bearer tokens. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+### About Oda and Oda's official MCP
 
-## Configuration
+Oda now operates an **official remote MCP server** at [`https://oda.com/mcp`](https://oda.com/mcp) (OAuth sign-in, 25 tools plus category tree for product search, recipes, saved lists, orders, delivery slots, and cart management; no checkout; governed by [Oda's MCP Developer Terms](https://oda.com/no-en/legal/mcp-developer-terms/)).
 
-Everything lives in one directory, `$SKAFFERI_HOME` (default `~/.local/state/skafferi`):
+- **How they differ:** Oda's official MCP lets an AI search Oda, browse recipes/orders, pick slots, and edit your cart directly. `skafferi` adds the stateful household layer on top of a store — burn-rate tracking, pantry state, CLI-enforced budget ceilings, human-edit preservation, EU-14 allergen gating, visual cards, and closed-loop learning.
+- **Current `skafferi-oda` status:** `skafferi-oda` has **not yet been migrated** to Oda's official OAuth MCP interface. Today it still authenticates with your Oda email and password against the unofficial web API behind `oda.com`. Automated access via the private web API may violate Oda's website terms and can break whenever Oda changes its site — use it at your own risk. Moving `skafferi-oda` onto Oda's official OAuth MCP interface is being evaluated against Oda's MCP Developer Terms (including its caching and naming rules). See [`packages/skafferi-oda/README.md`](packages/skafferi-oda/README.md).
 
-- `config.toml`: household, provider, limits, polling, calendar, notifications and MCP settings
-- `skafferi.db`: SQLite database
-- `secrets/`: one `0600` file per secret, set with `skafferi auth set <name>`
+## Guardrails, config & deployment
 
-Spending ceilings and the kill switch can only be changed from the CLI:
+Everything lives in one directory, `$SKAFFERI_HOME` (default `~/.local/state/skafferi`): `config.toml`, `skafferi.db`, and `secrets/` (`0600` files managed via `skafferi auth set <name>`).
+
+High-trust controls are **local CLI only** and prompt for confirmation (`skafferi kill` halts store, cart, and plan mutations while allowing local conversation notes and inbox bookkeeping):
 
 ```bash
 skafferi limits set max_cart_amount 2500.00
-skafferi kill --reason "away"
+skafferi kill --reason "traveling"
 skafferi enable
+skafferi safety trust <sku_id> --eu14 peanuts --level free
 ```
 
-## Deploy
-
-Docker Compose and systemd setups, tokens, calendars, notifications and backups are in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+Docker Compose, systemd, TLS/Tailscale exposure, ICS/CalDAV calendars, `ntfy`/Home Assistant webhooks, and backups are documented in **[docs/OPERATIONS.md](docs/OPERATIONS.md)**.
 
 ## Development
 
 ```bash
 uv sync --all-packages
-make check              # lock, format, lint, types, import contracts, determinism, tests
+make check              # lock, ruff format/lint, strict mypy, import-linter, determinism, pytest
 uv build --all-packages
 ```
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) gives the overview and [docs/spec/](docs/spec/README.md) has the detailed design. See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/spec/](docs/spec/README.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Allergen safety
 
-skafferi is not a medical device and not a food safety device. It can help you avoid products with allergens you have told it about, but it can be wrong.
+`skafferi` is **not** a medical device and **not** a food safety device. It can help you filter products based on allergen rules you configure, but it can be wrong.
 
-- Allergen data comes from third parties (the store and Kassal.app) and may be wrong, missing or out of date. Kassal.app and Oda both describe their allergen data as informational only.
-- Products and recipes change. A product that was safe last week may not be today.
+- Allergen data comes from third parties (your store provider and optionally Kassal.app) and may be wrong, incomplete, or out of date. Both Oda and Kassal.app present their allergen data as informational only.
+- Recipes and ingredients change. A product that was safe last week may not be today.
 - **Always read the physical package before you eat or serve anything.**
 
-You use skafferi at your own risk. See the Apache-2.0 license for the warranty disclaimer.
+You use `skafferi` at your own risk. See [LICENSE](LICENSE) for the warranty disclaimer.
 
-## Disclaimer
+## Disclaimer & License
 
-skafferi is an independent project. It is not affiliated with, endorsed by, or sponsored by Oda Norway AS, Oda Group, or Kassal.app. Product and company names belong to their owners.
+`skafferi` is an independent project and is not affiliated with, endorsed by, or sponsored by Oda Norway AS, Oda Group, Kassal.app, or T3 Code. Product and company names belong to their respective owners.
 
-## License
-
-[Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
