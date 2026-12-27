@@ -3,6 +3,7 @@
 """`skafferi recipes ...`: the background writer's side of the polish queue, imports and checks."""
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -25,11 +26,13 @@ def add_recipes_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]
     p_next.add_argument("--wait", type=float, default=0.0)
     p_save = rs.add_parser("save-job", help="Check and save a written card (JSON on stdin)")
     p_save.add_argument("job_id", type=int)
+    p_save.add_argument("--attempt", type=int, default=None, help="Claim token from next-job")
     p_save.add_argument("--model", required=True)
     p_save.add_argument("--fallback", action="store_true")
     p_save.add_argument("--file", default="-")
     p_fail = rs.add_parser("fail-job", help="Give a job back to the queue with an error")
     p_fail.add_argument("job_id", type=int)
+    p_fail.add_argument("--attempt", type=int, default=None, help="Claim token from next-job")
     p_fail.add_argument("--error", required=True)
     p_imp = rs.add_parser("import", help="Save a ready card as is (after the same checks)")
     p_imp.add_argument("file")
@@ -71,6 +74,7 @@ def cmd_recipes(args: argparse.Namespace, *, home: Home, runners: CliRunners) ->
                         {
                             "job": {
                                 "job_id": brief.job_id,
+                                "attempt": brief.attempt,
                                 "recipe_id": brief.recipe_id,
                                 "kind": brief.kind,
                                 "system": brief.system,
@@ -92,11 +96,15 @@ def cmd_recipes(args: argparse.Namespace, *, home: Home, runners: CliRunners) ->
                 _read_body(str(args.file)),
                 model=str(args.model),
                 fallback=bool(args.fallback),
+                attempt=args.attempt,
             )
             emit_output(res, as_json=True)
             return EXIT_OK if res.get("saved") else EXIT_REJECTED
         if sub == "fail-job":
-            emit_output(services.recipes.fail(int(args.job_id), str(args.error)), as_json=True)
+            emit_output(
+                services.recipes.fail(int(args.job_id), str(args.error), attempt=args.attempt),
+                as_json=True,
+            )
             return EXIT_OK
         if sub == "import":
             res = services.recipes.import_card(
@@ -140,7 +148,7 @@ def cmd_recipes(args: argparse.Namespace, *, home: Home, runners: CliRunners) ->
             path = write_page(
                 render_recipe_page(shown.shown),
                 out,
-                f"recipe-{shown.recipe_id}".replace(":", "-"),
+                "recipe-" + hashlib.sha256(str(shown.recipe_id).encode()).hexdigest()[:16],
                 now=services.clock.now(),
             )
             emit_output(

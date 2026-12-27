@@ -17,6 +17,7 @@ that failed Skafferi's deterministic checks.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
@@ -52,7 +53,8 @@ def _skafferi(
     except json.JSONDecodeError:
         data = {"raw": proc.stdout[-500:]}
     if proc.returncode not in (0, 3):
-        raise WriterError(f"skafferi {args[0:2]} failed ({proc.returncode}): {proc.stderr[-400:]}")
+        detail = (proc.stderr or proc.stdout)[-400:]
+        raise WriterError(f"skafferi {args[0:2]} failed ({proc.returncode}): {detail}")
     return proc.returncode, data if isinstance(data, dict) else {"value": data}
 
 
@@ -71,6 +73,8 @@ def _run_writer(job: dict[str, object], prompt: str, workdir: Path) -> dict[str,
     if proc.returncode != 0:
         raise WriterError(f"writer exit {proc.returncode}: {(proc.stderr or proc.stdout)[-300:]}")
     data = json.loads(proc.stdout)
+    if not isinstance(data, dict):
+        raise WriterError("writer answered with something other than a JSON object")
     if data.get("is_error"):
         raise WriterError(f"writer error: {str(data.get('result'))[:300]}")
     card = data.get("structured_output")
@@ -114,24 +118,29 @@ def _run_fallback(job: dict[str, object], prompt: str, workdir: Path) -> dict[st
     return _json_in("".join(texts) or proc.stdout)
 
 
+# OSError covers a writer missing from PATH, e.g. under a systemd user unit.
+_WRITE_ERRORS = (WriterError, subprocess.TimeoutExpired, json.JSONDecodeError, OSError)
+
+
 def handle(job: dict[str, object]) -> str:
     job_id = str(job["job_id"])
+    token = ["--attempt", str(job.get("attempt", ""))] if job.get("attempt") else []
     prompt = str(job["prompt"])
     with tempfile.TemporaryDirectory(prefix="recipe-writer-") as tmp:
         workdir = Path(tmp)
         model, fallback = "claude-opus-5-5", False
         try:
             card = _run_writer(job, prompt, workdir)
-        except (WriterError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        except _WRITE_ERRORS as exc:
             print(f"job {job_id}: writer failed ({exc}); trying fallback", file=sys.stderr)
             model, fallback = "gemini-4-neon", True
             try:
                 card = _run_fallback(job, prompt, workdir)
-            except (WriterError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc2:
-                _skafferi(["recipes", "fail-job", job_id, "--error", str(exc2)[:400]])
+            except _WRITE_ERRORS as exc2:
+                _skafferi(["recipes", "fail-job", job_id, *token, f"--error={str(exc2)[:400]}"])
                 return "failed"
         for attempt in (1, 2):
-            args = ["recipes", "save-job", job_id, "--model", model]
+            args = ["recipes", "save-job", job_id, *token, "--model", model]
             if fallback:
                 args.append("--fallback")
             code, res = _skafferi(args, stdin=json.dumps(card, ensure_ascii=False))
@@ -139,7 +148,7 @@ def handle(job: dict[str, object]) -> str:
                 return "saved"
             issues = str(res.get("error") or res.get("issues"))
             if attempt == 2:
-                _skafferi(["recipes", "fail-job", job_id, "--error", issues[:400]])
+                _skafferi(["recipes", "fail-job", job_id, *token, f"--error={issues[:400]}"])
                 return "rejected"
             repair = (
                 f"{prompt}\n\nYour previous card failed these checks. Fix exactly these and "
@@ -152,8 +161,8 @@ def handle(job: dict[str, object]) -> str:
                     if fallback
                     else _run_writer(job, repair, workdir)
                 )
-            except (WriterError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
-                _skafferi(["recipes", "fail-job", job_id, "--error", str(exc)[:400]])
+            except _WRITE_ERRORS as exc:
+                _skafferi(["recipes", "fail-job", job_id, *token, f"--error={str(exc)[:400]}"])
                 return "failed"
     return "failed"
 
@@ -177,7 +186,22 @@ def main(argv: list[str] | None = None) -> int:
         job = got.get("job")
         if isinstance(job, dict):
             started = time.perf_counter()
-            outcome = handle(job)
+            try:
+                outcome = handle(job)
+            except Exception as exc:
+                print(f"job {job.get('job_id')}: crashed ({exc!r})", file=sys.stderr)
+                outcome = "crashed"
+                token = [f"--attempt={job['attempt']}"] if job.get("attempt") else []
+                with contextlib.suppress(Exception):
+                    _skafferi(
+                        [
+                            "recipes",
+                            "fail-job",
+                            str(job["job_id"]),
+                            *token,
+                            f"--error={exc!r}"[:400],
+                        ]
+                    )
             took = time.perf_counter() - started
             print(f"job {job['job_id']} {job['kind']} {job['recipe_id']}: {outcome} in {took:.0f}s")
             sys.stdout.flush()

@@ -3,12 +3,14 @@
 """Recipe type and aliases, versioned recipe cards, and the background polish queue."""
 
 import json
+import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Final, Literal
 
 from skafferi.clock import format_utc, parse_utc
+from skafferi.identity.allergens import AllergenRuleSpec
 from skafferi.identity.ids import HouseholdId
 from skafferi.store.db import Database
 from skafferi.store.sql import (
@@ -26,6 +28,7 @@ from skafferi.store.sql import (
     SQL_RECIPE_JOB_QUEUED_GET,
     SQL_RECIPE_JOB_REPLACE,
     SQL_RECIPE_JOB_REQUEUE_STALE,
+    SQL_RECIPE_JOB_RETIRE_STALE,
     SQL_RECIPE_JOB_SET_STATUS,
     SQL_RECIPE_META_GET,
     SQL_RECIPE_META_SET,
@@ -34,7 +37,9 @@ from skafferi.store.sql import (
 
 JobKind = Literal["polish", "new", "edit", "rewrite"]
 _KIND_RANK: Final[dict[str, int]] = {"rewrite": 0, "polish": 1, "new": 2, "edit": 3}
-STALE_RUNNING: Final = timedelta(minutes=15)
+# Longer than one worker run at its worst (three 7 minute model calls).
+STALE_RUNNING: Final = timedelta(minutes=30)
+MAX_ATTEMPTS: Final = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,30 +228,54 @@ def enqueue_recipe_job(
     kind: JobKind,
     now: datetime,
     instruction: str | None = None,
+    not_before: datetime | None = None,
 ) -> int:
-    """Queue writing work for a recipe. One queued job per recipe; edits fold into it."""
+    """Queue writing work for a recipe. One queued job per recipe; edits fold into it.
+
+    New and edit jobs are urgent. Polish and rewrite never pull a waiting job forward,
+    so retries and the delayed rewrite after a fallback keep their backoff.
+    """
     now_iso = format_utc(now)
+    due = format_utc(not_before or now)
     with db.transaction() as conn:
         row = conn.execute(SQL_RECIPE_JOB_QUEUED_GET, (str(household_id), recipe_id)).fetchone()
         if row is None:
             cur = conn.execute(
                 SQL_RECIPE_JOB_INSERT,
-                (str(household_id), recipe_id, kind, instruction, now_iso, now_iso, now_iso),
+                (str(household_id), recipe_id, kind, instruction, due, now_iso, now_iso),
             )
             return int(cur.lastrowid or 0)
-        job_id, old_kind, old_instr = int(str(row[0])), str(row[1]), row[2]
-        new_kind = kind if _KIND_RANK[kind] >= _KIND_RANK.get(old_kind, 0) else old_kind
-        parts = [p for p in (old_instr, instruction) if isinstance(p, str) and p]
-        merged = "; ".join(dict.fromkeys(parts))[:500] or None
-        conn.execute(SQL_RECIPE_JOB_REPLACE, (new_kind, merged, now_iso, now_iso, job_id))
+        job_id = int(str(row[0]))
+        _merge_into(conn, job_id, row, kind, instruction, due, now_iso)
         return job_id
+
+
+def _merge_into(
+    conn: sqlite3.Connection,
+    job_id: int,
+    row: Sequence[object],
+    kind: str,
+    instruction: str | None,
+    due: str,
+    now_iso: str,
+) -> None:
+    old_kind, old_instr, old_due = str(row[1]), row[2], str(row[3])
+    new_kind = kind if _KIND_RANK.get(kind, 0) >= _KIND_RANK.get(old_kind, 0) else old_kind
+    parts = [p for p in (old_instr, instruction) if isinstance(p, str) and p]
+    merged = "; ".join(dict.fromkeys(parts))[:500] or None
+    urgent = kind in ("new", "edit")
+    when = min(due, old_due) if urgent else max(due, old_due)
+    conn.execute(SQL_RECIPE_JOB_REPLACE, (new_kind, merged, when, now_iso, job_id))
 
 
 def claim_next_job(db: Database, *, now: datetime) -> RecipeJob | None:
     """Take the next due job, giving stale running jobs back to the queue first."""
     now_iso = format_utc(now)
     with db.transaction() as conn:
-        conn.execute(SQL_RECIPE_JOB_REQUEUE_STALE, (now_iso, format_utc(now - STALE_RUNNING)))
+        stale = format_utc(now - STALE_RUNNING)
+        # A crashed run never blocks its recipe: retire it when a newer job waits, else retry.
+        conn.execute(SQL_RECIPE_JOB_RETIRE_STALE, (now_iso, stale, MAX_ATTEMPTS))
+        conn.execute(SQL_RECIPE_JOB_REQUEUE_STALE, (now_iso, stale))
         row = conn.execute(SQL_RECIPE_JOB_NEXT, (now_iso,)).fetchone()
         if row is None:
             return None
@@ -287,8 +316,17 @@ def finish_job(
                 if got is not None
                 else None
             )
-            if newer is not None:
-                # A newer queued job for the same recipe already covers this one.
+            if newer is not None and got is not None:
+                # A newer queued job covers this one; fold this job's request into it.
+                _merge_into(
+                    conn,
+                    int(str(newer[0])),
+                    newer,
+                    str(got[3]),
+                    got[4] if isinstance(got[4], str) else None,
+                    str(newer[3]),
+                    format_utc(now),
+                )
                 status = "failed"
         conn.execute(
             SQL_RECIPE_JOB_SET_STATUS,
@@ -310,3 +348,22 @@ def count_open_jobs(db: Database, household_id: HouseholdId) -> dict[str, int]:
 def list_written_recipe_ids(db: Database, household_id: HouseholdId) -> list[str]:
     rows = db.connection.execute(SQL_RECIPE_WRITTEN_IDS, (str(household_id),)).fetchall()
     return [str(r[0]) for r in rows]
+
+
+def hard_rule_specs(db: Database, household_id: HouseholdId) -> tuple[AllergenRuleSpec, ...]:
+    """Active hard exclusions the recipe text checks apply."""
+    from skafferi.store.domain_repo import list_active_rules
+
+    return tuple(
+        AllergenRuleSpec(
+            rule_id=r.rule_id,
+            pattern=r.pattern,
+            match_on=r.match_on,  # type: ignore[arg-type]
+            eu14_code=r.eu14_code,
+            allow_may_contain=r.allow_may_contain,
+        )
+        for r in list_active_rules(db, household_id)
+        if r.severity == "hard"
+        and r.kind == "exclude"
+        and r.match_on in ("eu14", "name", "concept", "dept")
+    )

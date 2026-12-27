@@ -33,7 +33,12 @@ from skafferi.store.domain_repo import (
     upsert_recipe,
     upsert_written_recipe,
 )
-from skafferi.store.recipe_cards import claim_next_job, get_latest_card, latest_job_for_recipe
+from skafferi.store.recipe_cards import (
+    claim_next_job,
+    get_job,
+    get_latest_card,
+    latest_job_for_recipe,
+)
 
 # Sunday 2026-12-27, 10:00 in Oslo.
 _NOW = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
@@ -147,6 +152,18 @@ def test_lookup_choices_and_none() -> None:
         "none"
     )
     assert find_recipes("kanelboller", today=_TODAY, catalog=_CATALOG, week=_WEEK).kind == "none"
+
+
+def test_named_dish_wins_over_the_day() -> None:
+    # Today's dinner is the chicken; a new bake today is not that dinner.
+    res = find_recipes("Jeg lager kanelboller i dag", today=_TODAY, catalog=_CATALOG, week=_WEEK)
+    assert res.kind == "none"
+    res = find_recipes("pancakes today", today=_TODAY, catalog=_CATALOG, week=_WEEK)
+    assert res.recipe_ids == ("r-pann",)
+    # The day still decides when its planned dish is what was named.
+    res = find_recipes("fisken på tirsdag", today=_TODAY, catalog=_CATALOG, week=_WEEK)
+    assert res.kind == "day"
+    assert res.plan_date == _TODAY + timedelta(days=2)
 
 
 def test_parse_day_prefers_planned_weekday() -> None:
@@ -490,3 +507,133 @@ async def test_show_recipe_not_found_and_choices(tmp_path: Path) -> None:
         data = res.structured_content  # type: ignore[attr-defined]
         assert data["found"] is False
         assert "write_recipe" in data["next"]
+
+
+# ------------------------------------------------------- review fixes
+
+
+def test_allergy_checks_lead_serves_and_scoped_exemptions() -> None:
+    milk = AllergenRuleSpec("r-milk", "", match_on="eu14", eu14_code=Eu14Allergen.MILK)
+    cream = _card(lead="Server med pisket kremfløte.")
+    assert any(i.code == "allergy" for i in check_card(parse_card(cream), hard_rules=[milk]))
+    either = _card()
+    either["groups"][0]["items"][3]["name"] = "melkefri margarin eller smør"  # type: ignore[index]
+    assert any(i.code == "allergy" for i in check_card(parse_card(either), hard_rules=[milk]))
+
+
+def test_last_step_part_is_the_exact_remainder() -> None:
+    body = _card()
+    body["steps"][1]["text"] = "Rør inn [[smor:2]] og la røra hvile."  # type: ignore[index]
+    body["steps"][2]["text"] = "Stek i [[smor:58]] og litt [[olje]]."  # type: ignore[index]
+    shown = show_card(parse_card(body), 2)
+    total = next(i.amount for _, items in shown.groups for i in items if i.id == "smor")
+    parts = [int(m) for s in shown.steps for m in re.findall(r"\*\*(\d+) g\*\* smør", s.text)]
+    assert total == f"{sum(parts)} g"
+
+
+def test_stale_job_is_retired_and_late_worker_refused(tmp_path: Path) -> None:
+    home, clock = _home(tmp_path)
+    with open_services(home, "rw", clock=clock) as services:
+        _recipe(services, "own:a", "A")
+        services.recipes.enqueue("own:a", "polish")
+        first = services.recipes.claim()
+        assert first is not None
+        # The worker crashes; meanwhile the user asks for a change.
+        services.recipes.change_recipe("own:a", instruction="mindre salt")
+        clock.advance(31 * 60)
+        edit = services.recipes.claim()
+        assert edit is not None
+        assert edit.kind == "edit"
+        assert get_job(services.db, first.job_id).status == "failed"  # type: ignore[union-attr]
+        # The same job reclaimed after a crash refuses the old run's answer.
+        services.recipes.fail(edit.job_id, "crash", attempt=edit.attempt)
+        clock.advance(600)
+        again = services.recipes.claim()
+        assert again is not None
+        assert again.attempt == edit.attempt + 1
+        with pytest.raises(ServiceError):
+            services.recipes.save_result(edit.job_id, _card(), model="m", attempt=edit.attempt)
+        assert services.recipes.save_result(
+            again.job_id, _card(), model="m", attempt=again.attempt
+        )["saved"]
+
+
+def test_legacy_recipe_view_uses_the_card_and_its_allergy_gate(tmp_path: Path) -> None:
+    home, clock = _home(tmp_path)
+    with open_services(home, "rw", clock=clock) as services:
+        services.recipes.import_card(_card(), recipe_id="own:k", recipe_type="baking")
+        view = services.cart.build_recipe_view(recipe_id="own:k")
+        assert view.steps[0].startswith("Visp 250 g hvetemel")
+        assert all("{" not in s for s in view.steps)
+        upsert_household_rule(
+            services.db,
+            household_id=services.guards.household_id,
+            rule_id="allergy-egg",
+            kind="exclude",
+            pattern="egg",
+            match_on="eu14",
+            eu14_code=Eu14Allergen.EGGS,
+            severity="hard",
+            source="stated",
+            now=_NOW,
+        )
+        assert services.cart.build_recipe_view(recipe_id="own:k").steps == ()
+
+
+@pytest.mark.asyncio
+async def test_change_recipe_finishes_outside_the_turn_lock(tmp_path: Path) -> None:
+    home, clock = _home(tmp_path)
+    with open_services(home, "rw", clock=clock) as services:
+        services.recipes.import_card(_card(), recipe_id="own:k", recipe_type="dinner")
+        seen: list[bool] = []
+        real_show = services.recipes.show
+
+        def spy(**kw: object) -> object:
+            seen.append(services.guards.turn_lock._async_lock.locked())
+            return real_show(**kw)  # type: ignore[arg-type]
+
+        services.recipes.show = spy  # type: ignore[method-assign]
+        res = await McpRuntime(services).dispatch_tool(
+            scope="mcp_chat",
+            bucket_key="tok:t",
+            token_id="t",
+            tool_name="change_recipe",
+            arguments={"recipe_id": "own:k", "type": "baking", "portions": 2},
+        )
+        data = res.structured_content  # type: ignore[attr-defined]
+        assert data.get("found") is True, data
+        assert data["changed"]["type"] == "baking"
+        assert data["portions"] == 2.0
+        assert seen == [False]
+
+
+@pytest.mark.parametrize(
+    ("query", "rid"),
+    [
+        ("kan jeg få se på laksen", "r-laks"),
+        ("let me see the pancakes", "r-pann"),
+        ("pannekakeoppskriften", "r-pann"),
+        ("fiskemiddagen denne uka", "r-torsk"),
+        ("frokost", "r-pann"),
+        ("breakfast", "r-pann"),
+    ],
+)
+def test_lookup_polite_phrasing_compounds_and_types(query: str, rid: str) -> None:
+    res = find_recipes(query, today=_TODAY, catalog=_CATALOG, week=_WEEK)
+    assert res.recipe_ids == (rid,), res
+
+
+def test_lookup_dinner_question_and_false_months() -> None:
+    for q in ("hva skal vi ha til middag i dag?", "what do we have for dinner tonight?"):
+        assert find_recipes(q, today=_TODAY, catalog=_CATALOG, week=_WEEK).plan_date == _TODAY
+    assert parse_day("dessert 2", today=_TODAY) is None
+    assert parse_day("4 marinert kylling", today=_TODAY) is None
+    assert parse_day("2. mai", today=_TODAY) == date(2027, 5, 2)
+
+
+def test_small_scaled_parts_never_show_zero() -> None:
+    body = _card()
+    body["steps"][0]["text"] = "Visp [[mel]], [[sukker:0.5]], [[egg]] og [[melk]]."  # type: ignore[index]
+    body["steps"][1]["text"] = "Rør inn [[smor:40]] og [[sukker:0.25]]."  # type: ignore[index]
+    shown = show_card(parse_card(body), 1)
+    assert all("**0" not in s.text for s in shown.steps)

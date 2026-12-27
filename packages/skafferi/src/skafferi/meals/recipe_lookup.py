@@ -52,6 +52,16 @@ _THIS_WEEK: Final = ("denne uka", "denne uken", "i uka", "i uke", "this week", "
 
 _STOP: Final = frozenset(
     [
+        "fa",
+        "se",
+        "er",
+        "ha",
+        "let",
+        "see",
+        "have",
+        "get",
+        "open",
+        "apne",
         "a",
         "an",
         "the",
@@ -433,14 +443,15 @@ def parse_day(text: str, *, today: date, plan_days: Sequence[date] = ()) -> date
         year = int(m.group(3)) if m.group(3) else _near_year(today, int(m.group(2)))
         year = year + 2000 if year < 100 else year
         return _safe_date(year, int(m.group(2)), int(m.group(1)))
-    m = re.search(r"\b(\d{1,2})\.? ?([a-z]{3})[a-z]*\b", q) or re.search(
-        r"\b([a-z]{3})[a-z]* (\d{1,2})\b", q
-    )
-    if m:
+    for m in [
+        *re.finditer(r"\b(\d{1,2})\.? ?([a-z]+)\b", q),
+        *re.finditer(r"\b([a-z]+) (\d{1,2})\b", q),
+    ]:
         a, b = m.group(1), m.group(2)
-        day_s, mon_s = (a, b) if a.isdigit() else (b, a)
-        if mon_s in _MONTHS:
-            month = _MONTHS[mon_s]
+        day_s, word = (a, b) if a.isdigit() else (b, a)
+        # "4 marinert kylling" and "dessert 2" are not dates: the whole word must be a month.
+        if word in _MONTH_NAMES or (len(word) == 3 and word in _MONTHS):
+            month = _MONTHS[word[:3]]
             return _safe_date(_near_year(today, month), month, int(day_s))
     for name, wd in _WEEKDAYS.items():
         if re.search(rf"\b{name}(?:ens|en|s)?\b", q):
@@ -485,7 +496,11 @@ def _terms(q: str) -> list[tuple[str, ...]]:
         if word in _STOP or len(word) < 2 or any(c.isdigit() for c in word) or _is_day_word(word):
             continue
         # "fiskeretten", "kyllingretter": the dish word is the first part.
-        word = re.sub(r"(?<=[a-z]{3})(?:retten|rettene|retter|rett)$", "", word)
+        word = re.sub(
+            r"(?<=[a-z]{3})(?:retten|rettene|retter|rett|middagen|middag|oppskriften|oppskrift)$",
+            "",
+            word,
+        )
         base = word[:-1] if word.endswith("s") and len(word) > 3 else word
         options = {word, base, _stem(word)}
         for key in (word, base, _stem(word)):
@@ -537,6 +552,22 @@ def _category_of(term: tuple[str, ...]) -> str | None:
     return None
 
 
+# Words that name a recipe type rather than an ingredient: "frokost", "bakst", "drikke".
+_TYPE_WORDS: Final = {
+    "frokost": "breakfast",
+    "breakfast": "breakfast",
+    "bakst": "baking",
+    "bakverk": "baking",
+    "drikke": "drink",
+    "drink": "drink",
+    "drinks": "drink",
+}
+
+
+def _type_of(term: tuple[str, ...]) -> str | None:
+    return next((_TYPE_WORDS[a] for a in term if a in _TYPE_WORDS), None)
+
+
 def _in_category(cat: str, haystack: str) -> bool:
     return any(_contains(haystack, w) for w in CATEGORIES.get(cat, ()))
 
@@ -575,6 +606,8 @@ def rank_recipes(
                     best = 6.0
                 elif any(_contains(a_text, a) for a_text in aliases for a in term):
                     best = 5.0
+                elif (wanted := _type_of(term)) is not None:
+                    best = 4.0 if rec.recipe_type == wanted else 0.0
                 else:
                     cat = _category_of(term)
                     if cat is not None and _in_category(cat, everything):
@@ -620,17 +653,16 @@ def find_recipes(
     terms = _terms(q)
     if day is not None and not terms:
         return LookupResult("day", plan_date=day)
-    if day is not None:
-        # "the fish on friday": the day decides when it has a recipe.
-        rid = week.get(day)
-        if rid is not None:
-            return LookupResult("day", plan_date=day)
     if not terms:
         return LookupResult("none")
 
+    # A named dish wins over the day: "I'm making cinnamon rolls today" is not today's dinner.
     scored = rank_recipes(query, today=today, catalog=catalog, week=week)
     if not scored:
-        return LookupResult("day", plan_date=day) if day is not None else LookupResult("none")
+        return LookupResult("none")
+    if day is not None and week.get(day) in {s[3] for s in scored if s[0] == scored[0][0]}:
+        # "the fish on friday": the planned dish, with its planned portions.
+        return LookupResult("day", plan_date=day)
     top = scored[0]
     rivals = [s for s in scored[1:] if s[0] == top[0]]
     if not rivals or top[1] - rivals[0][1] >= 4:

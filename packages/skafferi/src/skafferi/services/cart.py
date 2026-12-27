@@ -43,6 +43,13 @@ from skafferi.identity.taxonomy import CategoryMapping, Dept, RawCategoryContext
 from skafferi.inventory import InventoryParams, project_pantry
 from skafferi.learning.ramp import compute_confidence_ramp
 from skafferi.locale import get_locale
+from skafferi.meals.recipe_card import (
+    CARD_FORMAT,
+    CardFormatError,
+    allergy_issues,
+    parse_card,
+    show_card,
+)
 from skafferi.providers.context import ProviderHandle
 from skafferi.providers.errors import ProviderAuthError, ProviderError
 from skafferi.providers.models import CartLineTarget, ProviderCart, ProviderProduct
@@ -127,6 +134,7 @@ from skafferi.store.domain_repo import (
     upsert_inbox_item,
 )
 from skafferi.store.poll_state import load_poll_record, save_poll_state
+from skafferi.store.recipe_cards import hard_rule_specs
 from skafferi.store.sql import (
     SQL_CART_BASELINE_LIST,
     SQL_CART_PROPOSAL_LATEST_APPLIED,
@@ -3017,6 +3025,22 @@ class CartService:
         written = get_latest_written_recipe(
             self._db, self.household_id, rec.recipe_id, portions=effective_portions
         )
+        if written is not None and written.get("format") == CARD_FORMAT:
+            # A structured card: same allergy gate as show_recipe, then plain step text.
+            try:
+                card = parse_card(written)
+            except CardFormatError:
+                card = None
+            if card is not None and not allergy_issues(
+                card, hard_rule_specs(self._db, self.household_id)
+            ):
+                shown = show_card(card, effective_portions or card.portions)
+                intro = shown.lead
+                steps = tuple(st.text.replace("**", "") for st in shown.steps)
+                tips = tuple(st.tip for st in shown.steps if st.tip)
+            else:
+                intro, steps, tips = None, (), ()
+            written = None
         if written is not None:
             raw_intro = written.get("intro") or written.get("lead")
             if isinstance(raw_intro, str) and raw_intro.strip():

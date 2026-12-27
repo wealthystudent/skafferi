@@ -87,6 +87,8 @@ class ToolSpec:
     input_schema: Mapping[str, object]
     handler: ToolHandler
     transactional_idempotency: bool = False
+    # Runs after the turn lock is released, for slow waits that must not block the household.
+    finish: ToolHandler | None = None
 
 
 def canonical_args_sha256(args: Mapping[str, object]) -> str:
@@ -286,17 +288,24 @@ async def _h_get_card(
         if include_html and payload.html is not None
         else None
     )
-    if include_html and payload.html is not None:
+    if include_html and payload.html is not None and ctx.scope != "mcp_read":
         # The same page as a file, so the assistant renders it by path instead of retyping it.
+        # Read-only callers get the inline HTML only and never write files.
         out_dir, host_dir = _cards_dirs(services)
-        written = write_page(payload.html, out_dir, f"card-{kind.value}", now=services.clock.now())
-        rows = len(view.days) if isinstance(view, WeekView) else 8
-        data["render"] = {
-            "tool": "html_render",
-            "path": str(host_dir / written.name),
-            "height": min(2000, 90 + 64 * max(rows, 1)),
-            "title": payload.text.split("\n", 1)[0][:200] or kind.value,
-        }
+        try:
+            written: Path | None = write_page(
+                payload.html, out_dir, f"card-{kind.value}", now=services.clock.now()
+            )
+        except OSError:
+            written = None
+        if written is not None:
+            rows = len(view.days) if isinstance(view, WeekView) else 8
+            data["render"] = {
+                "tool": "html_render",
+                "path": str(host_dir / written.name),
+                "height": min(2000, 90 + 64 * max(rows, 1)),
+                "title": payload.text.split("\n", 1)[0][:200] or kind.value,
+            }
     return ToolDispatchOutcome(data=data, embedded_card=card_att)
 
 
@@ -632,17 +641,26 @@ async def _h_show_recipe(
 async def _h_write_recipe(
     services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
-    rtype = _opt_str(args, "type") or "dinner"
     rid = services.recipes.create_recipe(
         title=_req_str(args, "title"),
-        recipe_type=rtype,
+        recipe_type=_opt_str(args, "type") or "dinner",
         portions=_opt_float(args, "portions", above=0),
         aliases=_opt_str_list(args, "aliases"),
         notes=_opt_str(args, "notes"),
     )
     job = latest_job_for_recipe(services.db, services.guards.household_id, rid)
-    done = job is None or await _wait_for_card(services, rid, job.job_id)
-    if not done:
+    return ToolDispatchOutcome(
+        data={"recipe_id": rid, "job_id": job.job_id if job is not None else None}
+    )
+
+
+async def _finish_written(
+    services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
+) -> ToolDispatchOutcome:
+    """Wait for the writer outside the turn lock, then show the card like show_recipe."""
+    rid = _req_str(args, "recipe_id")
+    job_id = args.get("job_id")
+    if isinstance(job_id, int) and not await _wait_for_card(services, rid, job_id):
         return ToolDispatchOutcome(
             data={
                 "found": "writing",
@@ -651,8 +669,15 @@ async def _h_write_recipe(
                 "When the user asks again, call show_recipe with this recipe_id.",
             }
         )
-    shown = services.recipes.show(recipe_id=rid, portions=_opt_float(args, "portions", above=0))
-    return ToolDispatchOutcome(data=_recipe_outcome(services, shown))
+    portions = args.get("portions")
+    shown = services.recipes.show(
+        recipe_id=rid, portions=float(portions) if isinstance(portions, (int, float)) else None
+    )
+    data = _recipe_outcome(services, shown)
+    changed = args.get("changed")
+    if isinstance(changed, dict):
+        data["changed"] = changed
+    return ToolDispatchOutcome(data=data)
 
 
 async def _h_change_recipe(
@@ -667,19 +692,14 @@ async def _h_change_recipe(
         recipe_type=_opt_str(args, "type"),
         aliases=raw_aliases or None,
     )
-    job_id = res.get("job_id")
-    if isinstance(job_id, int) and not await _wait_for_card(services, rid, job_id):
-        return ToolDispatchOutcome(
-            data={
-                "found": "writing",
-                "recipe_id": rid,
-                "next": "Say the change is saved and the new version is ready in a minute.",
-            }
-        )
-    shown = services.recipes.show(recipe_id=rid, portions=_opt_float(args, "portions", above=0))
-    data = _recipe_outcome(services, shown)
-    data["changed"] = {k: v for k, v in res.items() if k != "recipe_id"}
-    return ToolDispatchOutcome(data=data)
+    return ToolDispatchOutcome(
+        data={
+            "recipe_id": rid,
+            "job_id": res.get("job_id"),
+            "portions": _opt_float(args, "portions", above=0),
+            "changed": {k: v for k, v in res.items() if k != "recipe_id"},
+        }
+    )
 
 
 async def _h_add_missing_to_cart(
@@ -702,8 +722,11 @@ async def _h_add_missing_to_cart(
                 for ln in lines
                 if isinstance(ln, dict) and isinstance(ln.get("sku_id"), int)
             }
-    except ServiceError:
-        in_cart = set()
+    except ServiceError as exc:
+        # Without the live cart an add could lower a line that is already there.
+        raise ServiceError(
+            "cart.unavailable", "The cart cannot be read right now; nothing was added"
+        ) from exc
     added: list[str] = []
     skipped: list[dict[str, object]] = []
     for iid, sku_id in missing.items():
@@ -715,16 +738,32 @@ async def _h_add_missing_to_cart(
             skipped.append({"name": name, "reason": "already in the cart"})
             continue
         try:
-            await services.cart.set_item_quantity(
+            res = await services.cart.set_item_quantity(
                 sku_id=sku_id,
                 quantity_milli=1000,
                 authority=ctx.authority,
                 actor="mcp",
                 scope=ctx.scope,
             )
-            added.append(name)
         except ServiceError as exc:
             skipped.append({"name": name, "reason": exc.code})
+            continue
+        # Only a confirmed increase counts; ceilings and allergy blocks come back as data.
+        deltas = res.get("applied_deltas")
+        grew = isinstance(deltas, list) and any(
+            isinstance(d, dict)
+            and d.get("sku_id") == int(sku_id)
+            and int(d.get("delta_milli") or 0) > 0
+            for d in deltas
+        )
+        if res.get("status") == "applied" and grew:
+            added.append(name)
+            in_cart.add(int(sku_id))
+            continue
+        blockers = res.get("blockers")
+        first = blockers[0] if isinstance(blockers, list) and blockers else None
+        reason = first.get("code") if isinstance(first, dict) else res.get("status")
+        skipped.append({"name": name, "reason": str(reason or "not_added")})
     return ToolDispatchOutcome(data={"recipe_id": rid, "added": added, "not_added": skipped})
 
 
@@ -1921,6 +1960,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
             "required": ["title", "type"],
         },
         handler=_h_write_recipe,
+        finish=_finish_written,
     ),
     ToolSpec(
         name="change_recipe",
@@ -1947,6 +1987,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
             "required": ["recipe_id"],
         },
         handler=_h_change_recipe,
+        finish=_finish_written,
     ),
     ToolSpec(
         name="add_missing_to_cart",

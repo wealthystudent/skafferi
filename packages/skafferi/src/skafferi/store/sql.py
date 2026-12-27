@@ -1735,7 +1735,7 @@ SQL_RECIPE_CARD_RETIRE: Final = (
 )
 
 SQL_RECIPE_JOB_QUEUED_GET: Final = (
-    "SELECT job_id, kind, instruction FROM recipe_jobs "
+    "SELECT job_id, kind, instruction, not_before FROM recipe_jobs "
     "WHERE household_id = ? AND recipe_id = ? AND status = 'queued'"
 )
 
@@ -1781,6 +1781,16 @@ SQL_RECIPE_JOB_LATEST_FOR_RECIPE: Final = (
 SQL_RECIPE_JOB_SET_STATUS: Final = (
     "UPDATE recipe_jobs SET status = ?, last_error = ?, not_before = ?, updated_at = ? "
     "WHERE job_id = ? AND status = 'running'"
+)
+
+SQL_RECIPE_JOB_RETIRE_STALE: Final = (
+    "UPDATE recipe_jobs SET status = 'failed', last_error = 'stale run; retired', "
+    "       updated_at = ? "
+    "WHERE status = 'running' AND updated_at < ? "
+    "  AND (attempts >= ? "
+    "       OR EXISTS (SELECT 1 FROM recipe_jobs q "
+    "                  WHERE q.household_id = recipe_jobs.household_id "
+    "                    AND q.recipe_id = recipe_jobs.recipe_id AND q.status = 'queued'))"
 )
 
 SQL_RECIPE_JOB_REQUEUE_STALE: Final = (

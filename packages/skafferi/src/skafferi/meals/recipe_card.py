@@ -328,6 +328,11 @@ def check_card(
     return issues
 
 
+_SEGMENT_RE: Final = re.compile(
+    r"[,;:/()\n.!?]|\s(?:eller|og|med|or|and|with|\+|&)\s", re.IGNORECASE
+)
+
+
 def allergy_issues(
     card: RecipeCard,
     hard_rules: Sequence[AllergenRuleSpec],
@@ -335,16 +340,18 @@ def allergy_issues(
     extra_text: Sequence[str] = (),
 ) -> list[CardIssue]:
     """Check every ingredient line, group, step and tip against hard rules, failing closed."""
-    texts = [card.title, *extra_text]
+    texts = [card.title, card.lead, card.serves, *extra_text]
     texts.extend(f"{i.name} {i.note}" for i in card.ingredients())
     texts.extend(g.name for g in card.groups if g.name)
     for s in card.steps:
         texts.append(_REF_RE.sub(" ", s.text))
         if s.tip:
             texts.append(s.tip)
+    # An exemption ("melkefri") only covers its own part: "melkefri margarin eller smør" fails.
+    segments = [seg for text in texts if text for seg in _SEGMENT_RE.split(text) if seg.strip()]
     issues: list[CardIssue] = []
     for rule in hard_rules:
-        for text in texts:
+        for text in segments:
             hit = text_hits_rule(text, rule)
             if hit is None:
                 issues.append(
@@ -474,11 +481,14 @@ def show_card(
                 and it.amount
                 and abs(sum(p for *_, p in refs) - it.amount) < (0.02 * it.amount + 0.01)
             ):
-                val = max(total - done, 0.0)
-                if abs(factor - 1.0) > 1e-9:
-                    val = round_amount(val, it.unit, it.name) if val > 0 else 0.0
+                # Exactly what is left of the rounded list amount, never rounded again.
+                val = round(max(total - done, 0.0), 2)
             else:
-                val = part if abs(factor - 1.0) < 1e-9 else round_amount(part * factor, it.unit)
+                val = (
+                    part
+                    if abs(factor - 1.0) < 1e-9
+                    else min(round_amount(part * factor, it.unit, it.name), max(total - done, 0.0))
+                )
             parts[(sn, mn)] = val
             done += val
 
@@ -494,7 +504,8 @@ def show_card(
                 continue
             name = _lower_first(ref.name)
             amt = parts.get((sn, mn)) if m.group(2) is not None else totals.get(ref.id)
-            out.append(name if amt is None else f"**{format_amount(amt, ref.unit)}** {name}")
+            # A part rounded away to nothing reads as "the rest", not "0 ss".
+            out.append(name if not amt else f"**{format_amount(amt, ref.unit)}** {name}")
         out.append(step.text[pos:])
         steps.append(CardStep("".join(out), step.minutes, step.tip))
 

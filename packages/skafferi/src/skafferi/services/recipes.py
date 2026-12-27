@@ -24,6 +24,7 @@ from skafferi.meals.recipe_card import (
     CardIssue,
     RecipeCard,
     ShownCard,
+    allergy_issues,
     card_to_body,
     check_card,
     parse_card,
@@ -47,6 +48,7 @@ from skafferi.store.domain_repo import (
     upsert_recipe,
 )
 from skafferi.store.recipe_cards import (
+    MAX_ATTEMPTS,
     RecipeJob,
     claim_next_job,
     count_open_jobs,
@@ -55,6 +57,7 @@ from skafferi.store.recipe_cards import (
     get_job,
     get_latest_card,
     get_recipe_meta,
+    hard_rule_specs,
     insert_card_version,
     latest_job_for_recipe,
     list_recipe_catalog,
@@ -65,7 +68,7 @@ from skafferi.store.sql import SQL_SKU_CONCEPT_PREFIX_BY_STORE
 
 CardState = Literal["polished", "plain", "rewrite"]
 _COOKING: Final = ("proposed", "accepted", "cooked")
-_MAX_ATTEMPTS: Final = 4
+_MAX_ATTEMPTS: Final = MAX_ATTEMPTS
 # Generic cupboard basics are never flagged as missing.
 _BASICS: Final = frozenset(
     {
@@ -200,6 +203,7 @@ class RecipeShow:
 @dataclass(frozen=True, slots=True)
 class WriterBrief:
     job_id: int
+    attempt: int
     recipe_id: str
     kind: str
     system: str
@@ -227,22 +231,7 @@ class RecipeService:
     # ------------------------------------------------------------------ rules
 
     def hard_rule_specs(self) -> tuple[AllergenRuleSpec, ...]:
-        specs: list[AllergenRuleSpec] = []
-        for r in list_active_rules(self._db, self.household_id):
-            if r.severity != "hard" or r.kind != "exclude":
-                continue
-            if r.match_on not in ("eu14", "name", "concept", "dept"):
-                continue
-            specs.append(
-                AllergenRuleSpec(
-                    rule_id=r.rule_id,
-                    pattern=r.pattern,
-                    match_on=r.match_on,  # type: ignore[arg-type]
-                    eu14_code=r.eu14_code,
-                    allow_may_contain=r.allow_may_contain,
-                )
-            )
-        return tuple(specs)
+        return hard_rule_specs(self._db, self.household_id)
 
     def _rule_lines(self) -> tuple[list[str], list[str]]:
         hard: list[str] = []
@@ -311,8 +300,14 @@ class RecipeService:
         if res.kind == "match":
             rec = get_recipe(self._db, self.household_id, res.recipe_ids[0])
             if rec is not None:
-                day = next((d for d, rid in sorted(week.items()) if rid == rec.recipe_id), None)
+                # Only an upcoming, not yet cooked plan row lends its portions and shopping.
+                day = next(
+                    (d for d, rid in sorted(week.items()) if rid == rec.recipe_id and d >= today),
+                    None,
+                )
                 row = self._plan_row(day) if day is not None else None
+                if row is not None and row.plan_row is not None and row.plan_row.status == "cooked":
+                    row = None
                 return FoundRecipe(rec, row.plan_row if row is not None else None)
         if res.kind == "choices":
             titles = {c.recipe_id: c.title for c in catalog}
@@ -424,13 +419,13 @@ class RecipeService:
         usual = usual_portions(self._db, self.household_id)
         return usual or found.recipe.default_portions or card.portions
 
-    def _sku_allergy_block(self, card: RecipeCard, rec: StoredRecipe) -> list[str]:
+    def _sku_allergy_block(self, card: RecipeCard, rec: StoredRecipe | None) -> list[str]:
         sku_ids = {SkuId(i.sku_id) for i in card.ingredients() if i.sku_id is not None} | {
             SkuId(s)
-            for item in rec.ingredients
+            for item in (rec.ingredients if rec is not None else ())
             if isinstance(s := item.get("sku_id"), int) and not isinstance(s, bool)
         }
-        if not sku_ids:
+        if not sku_ids or not self.hard_rule_specs():
             return []
         verdicts = evaluate_skus_hard_rules(
             self._db,
@@ -439,11 +434,25 @@ class RecipeService:
             self._guards.clock.now(),
             persist_revocations=False,
         )
+        # Fail closed: unknown allergen info (ASK) blocks as well as a known allergen.
         return [
             f"sku {int(sid)}"
             for sid, (verdict, _reason) in sorted(verdicts.items())
-            if verdict is AllergenVerdict.BLOCK
+            if verdict is not AllergenVerdict.ALLOW
         ]
+
+    def allergy_gate(self, card: RecipeCard, rec: StoredRecipe | None) -> list[CardIssue]:
+        """The one allergy check for saving, importing and every render. Fails closed.
+
+        Pass `rec` only while the card is built from the stored recipe itself; a written
+        card lists its own ingredients, so an old blocked product cannot loop rewrites.
+        """
+        issues = allergy_issues(card, self.hard_rule_specs())
+        issues.extend(
+            CardIssue("allergy", f"{what} is not cleared for the household's allergies")
+            for what in self._sku_allergy_block(card, rec)
+        )
+        return issues
 
     def missing_items(self, card: RecipeCard, *, planned: bool) -> dict[str, SkuId | None]:
         """Ingredients Skafferi is confident are not at home: id -> SKU to buy (if known).
@@ -516,13 +525,7 @@ class RecipeService:
                 message="the recipe is being written; try again in a minute",
             )
         # Allergy gate on every render: rules may have changed since the card was written.
-        issues = [
-            i
-            for i in check_card(card, hard_rules=self.hard_rule_specs())
-            if i.code.startswith("allergy")
-        ]
-        blocked_skus = self._sku_allergy_block(card, rec)
-        if issues or blocked_skus:
+        if self.allergy_gate(card, rec if state == "plain" else None):
             if queue_polish:
                 self.enqueue(rec.recipe_id, "rewrite", "breaks an allergy rule; replace it")
             return RecipeShow(
@@ -723,6 +726,7 @@ class RecipeService:
         lines.append("Answer with the card as JSON only.")
         return WriterBrief(
             job_id=job.job_id,
+            attempt=job.attempts,
             recipe_id=job.recipe_id,
             kind=job.kind,
             system=WRITER_RULES,
@@ -749,11 +753,10 @@ class RecipeService:
         *,
         model: str,
         fallback: bool = False,
+        attempt: int | None = None,
     ) -> dict[str, object]:
         """Check a written card and store it as a new version. Returns issues when it fails."""
-        job = get_job(self._db, job_id)
-        if job is None or job.status != "running":
-            raise ServiceError("recipes.job_not_running", f"Job {job_id} is not running")
+        job = self._running_job(job_id, attempt)
         now = self._guards.clock.now()
         rec = get_recipe(self._db, job.household_id, job.recipe_id)
         if rec is None:
@@ -763,7 +766,7 @@ class RecipeService:
             card = parse_card(body)
         except CardFormatError as exc:
             return self._reject(job, [CardIssue("format", str(exc))])
-        issues = check_card(card, hard_rules=self.hard_rule_specs())
+        issues = [*check_card(card), *self.allergy_gate(card, None)]
         if issues:
             return self._reject(job, issues)
         insert_card_version(
@@ -787,7 +790,8 @@ class RecipeService:
                 aliases=[*(meta.aliases if meta else ()), *(str(a) for a in raw_aliases)][:20],
                 now=now,
             )
-        if job.kind == "new" and rec.source == "own" and not rec.ingredients:
+        # A recipe started from a title (even if an edit was folded into its first job).
+        if rec.source == "own" and not rec.ingredients:
             upsert_recipe(
                 self._db,
                 household_id=job.household_id,
@@ -809,7 +813,8 @@ class RecipeService:
                 job.household_id,
                 job.recipe_id,
                 kind="rewrite",
-                now=now + timedelta(hours=2),
+                now=now,
+                not_before=now + timedelta(hours=2),
                 instruction="written by the fallback model; rewrite to full quality",
             )
         return {"saved": True, "recipe_id": job.recipe_id, "issues": []}
@@ -823,10 +828,19 @@ class RecipeService:
             "error": text,
         }
 
-    def fail(self, job_id: int, error: str) -> dict[str, object]:
+    def _running_job(self, job_id: int, attempt: int | None) -> RecipeJob:
+        """The job, if this worker still holds it. A stale worker's late answer is refused."""
         job = get_job(self._db, job_id)
-        if job is None:
-            raise ServiceError("recipes.job_not_found", f"Job {job_id} not found")
+        if job is None or job.status != "running":
+            raise ServiceError("recipes.job_not_running", f"Job {job_id} is not running")
+        if attempt is not None and attempt != job.attempts:
+            raise ServiceError(
+                "recipes.job_reclaimed", f"Job {job_id} was taken over by another run"
+            )
+        return job
+
+    def fail(self, job_id: int, error: str, *, attempt: int | None = None) -> dict[str, object]:
+        job = self._running_job(job_id, attempt)
         now = self._guards.clock.now()
         if job.attempts >= _MAX_ATTEMPTS:
             finish_job(self._db, job_id, status="failed", now=now, error=error)
@@ -851,7 +865,7 @@ class RecipeService:
             card = parse_card(body)
         except CardFormatError as exc:
             raise ServiceError("recipes.invalid_card", str(exc)) from exc
-        issues = check_card(card, hard_rules=self.hard_rule_specs())
+        issues = [*check_card(card), *self.allergy_gate(card, None)]
         if issues:
             return {
                 "saved": False,
