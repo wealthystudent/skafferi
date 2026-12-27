@@ -8,14 +8,15 @@ from pathlib import Path
 
 from skafferi.store import sql as sql_mod
 
-_DDL_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "src"
-    / "skafferi"
-    / "store"
-    / "migrations"
-    / "001_initial.sql"
-)
+_MIGRATIONS = Path(__file__).resolve().parents[2] / "src" / "skafferi" / "store" / "migrations"
+_DDL_PATH = _MIGRATIONS / "001_initial.sql"
+
+
+def _apply_all(conn: sqlite3.Connection) -> None:
+    for path in sorted(_MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")):
+        conn.executescript(path.read_text(encoding="utf-8"))
+
+
 _NAMED_PARAM_RE = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -44,7 +45,7 @@ def test_all_sql_constants_are_registered() -> None:
 def test_every_sql_statement_explains_cleanly() -> None:
     conn = sqlite3.connect(":memory:")
     try:
-        conn.executescript(_DDL_PATH.read_text(encoding="utf-8"))
+        _apply_all(conn)
         for name, stmt in sorted(sql_mod.ALL_SQL_STATEMENTS.items()):
             params = _dummy_params(stmt)
             rows = conn.execute(f"EXPLAIN {stmt}", params).fetchall()

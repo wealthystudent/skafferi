@@ -2,17 +2,21 @@
 
 """Single declarative canonical v2 MCP tool registry and scope map (Spec 04 §5.1-§5.2)."""
 
+import asyncio
 import hashlib
 import json
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Final, Literal, cast
 
 from skafferi.cards import CardKind
 from skafferi.cards import render as render_card
+from skafferi.cards.recipe_page import estimate_height, render_recipe_page, write_page
 from skafferi.clock import parse_utc
+from skafferi.config.home import resolve_cards_dirs
 from skafferi.identity.allergens import Eu14Allergen
 from skafferi.identity.ids import HouseholdId, SkuId
 from skafferi.inventory import ResidualAction, StockStatus
@@ -22,8 +26,10 @@ from skafferi.presence.models import Occasion
 from skafferi.services.container import ServiceContainer
 from skafferi.services.cycles import is_delivery_for_cycle
 from skafferi.services.guards import ServiceError
+from skafferi.services.recipes import FoundRecipe, RecipeShow, summary_line
 from skafferi.services.stock_check import StorageFilter
-from skafferi.services.views import CardView
+from skafferi.services.views import CardView, WeekView
+from skafferi.store.recipe_cards import get_job, latest_job_for_recipe
 
 McpScope = Literal["mcp_read", "mcp_default", "mcp_plan", "mcp_retro", "mcp_chat", "mcp_full"]
 
@@ -280,6 +286,17 @@ async def _h_get_card(
         if include_html and payload.html is not None
         else None
     )
+    if include_html and payload.html is not None:
+        # The same page as a file, so the assistant renders it by path instead of retyping it.
+        out_dir, host_dir = _cards_dirs(services)
+        written = write_page(payload.html, out_dir, f"card-{kind.value}", now=services.clock.now())
+        rows = len(view.days) if isinstance(view, WeekView) else 8
+        data["render"] = {
+            "tool": "html_render",
+            "path": str(host_dir / written.name),
+            "height": min(2000, 90 + 64 * max(rows, 1)),
+            "title": payload.text.split("\n", 1)[0][:200] or kind.value,
+        }
     return ToolDispatchOutcome(data=data, embedded_card=card_att)
 
 
@@ -525,22 +542,190 @@ async def _h_save_own_dinner(
     return ToolDispatchOutcome(data=data)
 
 
-async def _h_save_recipe_text(
+# ---------------------------------------------------------------------------
+# Recipe cards: one call finds the recipe, writes the page and returns its path.
+# ---------------------------------------------------------------------------
+
+# Stay under common MCP client tool timeouts (about 60 s).
+_WRITE_WAIT_S: Final = 50.0
+
+
+def _cards_dirs(services: ServiceContainer) -> tuple[Path, Path]:
+    """Where the server writes pages, and the same folder as the assistant's host sees it."""
+    return resolve_cards_dirs(services.home)
+
+
+def _recipe_outcome(services: ServiceContainer, shown: RecipeShow) -> dict[str, object]:
+    if shown.status == "choices":
+        return {
+            "found": "choices",
+            "choices": [
+                {
+                    "recipe_id": c.recipe_id,
+                    "title": c.title,
+                    **({"plan_date": c.plan_date.isoformat()} if c.plan_date else {}),
+                }
+                for c in shown.choices
+            ],
+            "next": "Ask which one in one short line, then call show_recipe with its recipe_id.",
+        }
+    if shown.status == "blocked":
+        return {"found": "blocked", "recipe_id": shown.recipe_id, "message": shown.message}
+    if shown.status == "not_found" or shown.shown is None:
+        return {
+            "found": False,
+            "recipe_id": shown.recipe_id,
+            "message": shown.message,
+            "next": (
+                "Say you have no saved recipe for it, then call write_recipe."
+                if shown.recipe_id is None and shown.plan_date is None
+                else "Tell the user in one short line."
+            ),
+        }
+    card = shown.shown
+    now = services.clock.now()
+    page = render_recipe_page(card)
+    out_dir, host_dir = _cards_dirs(services)
+    key = hashlib.sha256(f"{shown.recipe_id}|{card.portions:g}".encode()).hexdigest()[:16]
+    written = write_page(page, out_dir, f"recipe-{key}", now=now)
+    path = str(host_dir / written.name)
+    height = estimate_height(card)
+    return {
+        "found": True,
+        "recipe_id": shown.recipe_id,
+        "title": card.title,
+        "portions": card.portions,
+        "summary": summary_line(shown),
+        "missing": list(shown.missing),
+        "render": {"tool": "html_render", "path": path, "height": height, "title": card.title},
+        "next": "Call html_render with render.path, render.height and render.title. "
+        "Then reply in one short line. Do not preview, do not write HTML.",
+    }
+
+
+async def _wait_for_card(services: ServiceContainer, recipe_id: str, job_id: int) -> bool:
+    """Wait while the background writer works on this recipe. True when it finished."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _WRITE_WAIT_S
+    while loop.time() < deadline:
+        job = get_job(services.db, job_id)
+        if job is None or job.status == "done":
+            return True
+        if job.status == "failed":
+            return False
+        await asyncio.sleep(1.0)
+    return False
+
+
+async def _h_show_recipe(
     services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
-    raw_body = args.get("body")
-    if not isinstance(raw_body, Mapping):
-        raise ServiceError("mcp.invalid_argument", "body must be an object")
-    data = await services.meals.save_recipe_text(
-        recipe_id=_req_str(args, "recipe_id"),
-        body=raw_body,
+    shown = services.recipes.show(
+        query=_opt_str(args, "query"),
+        plan_date=_opt_date(args, "plan_date"),
+        recipe_id=_opt_str(args, "recipe_id"),
         portions=_opt_float(args, "portions", above=0),
-        model=_opt_str(args, "model"),
-        actor="mcp",
-        scope=ctx.scope,
-        idempotency_key=ctx.idempotency_key,
     )
+    return ToolDispatchOutcome(data=_recipe_outcome(services, shown))
+
+
+async def _h_write_recipe(
+    services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
+) -> ToolDispatchOutcome:
+    rtype = _opt_str(args, "type") or "dinner"
+    rid = services.recipes.create_recipe(
+        title=_req_str(args, "title"),
+        recipe_type=rtype,
+        portions=_opt_float(args, "portions", above=0),
+        aliases=_opt_str_list(args, "aliases"),
+        notes=_opt_str(args, "notes"),
+    )
+    job = latest_job_for_recipe(services.db, services.guards.household_id, rid)
+    done = job is None or await _wait_for_card(services, rid, job.job_id)
+    if not done:
+        return ToolDispatchOutcome(
+            data={
+                "found": "writing",
+                "recipe_id": rid,
+                "next": "Say it is being written and will be ready in a minute or two. "
+                "When the user asks again, call show_recipe with this recipe_id.",
+            }
+        )
+    shown = services.recipes.show(recipe_id=rid, portions=_opt_float(args, "portions", above=0))
+    return ToolDispatchOutcome(data=_recipe_outcome(services, shown))
+
+
+async def _h_change_recipe(
+    services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
+) -> ToolDispatchOutcome:
+    rid = _req_str(args, "recipe_id")
+    raw_aliases = _opt_str_list(args, "aliases")
+    res = services.recipes.change_recipe(
+        rid,
+        instruction=_opt_str(args, "request"),
+        undo=_opt_bool(args, "undo", False),
+        recipe_type=_opt_str(args, "type"),
+        aliases=raw_aliases or None,
+    )
+    job_id = res.get("job_id")
+    if isinstance(job_id, int) and not await _wait_for_card(services, rid, job_id):
+        return ToolDispatchOutcome(
+            data={
+                "found": "writing",
+                "recipe_id": rid,
+                "next": "Say the change is saved and the new version is ready in a minute.",
+            }
+        )
+    shown = services.recipes.show(recipe_id=rid, portions=_opt_float(args, "portions", above=0))
+    data = _recipe_outcome(services, shown)
+    data["changed"] = {k: v for k, v in res.items() if k != "recipe_id"}
     return ToolDispatchOutcome(data=data)
+
+
+async def _h_add_missing_to_cart(
+    services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
+) -> ToolDispatchOutcome:
+    rid = _req_str(args, "recipe_id")
+    rec = services.recipes.find(recipe_id=rid)
+    if not isinstance(rec, FoundRecipe):
+        raise ServiceError("meals.recipe_not_found", f"Recipe {rid!r} not found")
+    card, _state = services.recipes.card_for(rec.recipe)
+    missing = services.recipes.missing_items(card, planned=False)
+    names = {i.id: i.name for i in card.ingredients()}
+    in_cart: set[int] = set()
+    try:
+        cart = await services.cart.check_cart(use_live=True)
+        lines = cart.get("lines")
+        if isinstance(lines, list):
+            in_cart = {
+                int(ln["sku_id"])
+                for ln in lines
+                if isinstance(ln, dict) and isinstance(ln.get("sku_id"), int)
+            }
+    except ServiceError:
+        in_cart = set()
+    added: list[str] = []
+    skipped: list[dict[str, object]] = []
+    for iid, sku_id in missing.items():
+        name = names.get(iid, iid)
+        if sku_id is None:
+            skipped.append({"name": name, "reason": "no known product"})
+            continue
+        if int(sku_id) in in_cart:
+            skipped.append({"name": name, "reason": "already in the cart"})
+            continue
+        try:
+            await services.cart.set_item_quantity(
+                sku_id=sku_id,
+                quantity_milli=1000,
+                authority=ctx.authority,
+                actor="mcp",
+                scope=ctx.scope,
+            )
+            added.append(name)
+        except ServiceError as exc:
+            skipped.append({"name": name, "reason": exc.code})
+    return ToolDispatchOutcome(data={"recipe_id": rid, "added": added, "not_added": skipped})
 
 
 async def _h_record_household_rule(
@@ -1691,23 +1876,93 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         handler=_h_save_own_dinner,
     ),
     ToolSpec(
-        name="save_recipe_text",
-        description="Cache rendered instructions/text for a stored recipe.",
+        name="show_recipe",
+        description=(
+            "Show a recipe card in one call. Pass the user's words as query (today, tomorrow, "
+            "a weekday, a date, a dish, an ingredient or a category, Norwegian or English) or "
+            "a recipe_id. Returns render.path and render.height for html_render, a one line "
+            "summary, choices when several match, or found=false when nothing is saved."
+        ),
+        mutating=False,
+        ceiling_guarded=False,
+        scopes=frozenset({"mcp_default", "mcp_plan", "mcp_chat", "mcp_full"}),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "recipe_id": {"type": "string"},
+                "plan_date": {"type": "string", "format": "date"},
+                "portions": {"type": "number", "minimum": 0.5, "maximum": 100},
+            },
+        },
+        handler=_h_show_recipe,
+    ),
+    ToolSpec(
+        name="write_recipe",
+        description=(
+            "Write and save a new recipe when show_recipe found none. A strong model writes it "
+            "in the background (usually under a minute); the result is shown like show_recipe."
+        ),
         mutating=True,
         ceiling_guarded=False,
-        scopes=frozenset({"mcp_plan", "mcp_chat", "mcp_full"}),
+        scopes=frozenset({"mcp_default", "mcp_plan", "mcp_chat", "mcp_full"}),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "maxLength": 80},
+                "type": {
+                    "type": "string",
+                    "enum": ["dinner", "baking", "breakfast", "drink", "other"],
+                },
+                "portions": {"type": "number", "minimum": 0.5, "maximum": 100},
+                "notes": {"type": "string", "maxLength": 300},
+                "aliases": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+            },
+            "required": ["title", "type"],
+        },
+        handler=_h_write_recipe,
+    ),
+    ToolSpec(
+        name="change_recipe",
+        description=(
+            "Change a saved recipe for good (request='mindre sukker'), undo the last change "
+            "(undo=true), or set its type or aliases. Not for changes that are only for today."
+        ),
+        mutating=True,
+        ceiling_guarded=False,
+        scopes=frozenset({"mcp_default", "mcp_plan", "mcp_chat", "mcp_full"}),
         input_schema={
             "type": "object",
             "properties": {
                 "recipe_id": {"type": "string"},
-                "body": {"type": "object"},
-                "portions": {"type": "number"},
-                "model": {"type": "string"},
-                "idempotency_key": _IDEMPOTENCY_PROP,
+                "request": {"type": "string", "maxLength": 400},
+                "undo": {"type": "boolean", "default": False},
+                "type": {
+                    "type": "string",
+                    "enum": ["dinner", "baking", "breakfast", "drink", "other"],
+                },
+                "aliases": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+                "portions": {"type": "number", "minimum": 0.5, "maximum": 100},
             },
-            "required": ["recipe_id", "body"],
+            "required": ["recipe_id"],
         },
-        handler=_h_save_recipe_text,
+        handler=_h_change_recipe,
+    ),
+    ToolSpec(
+        name="add_missing_to_cart",
+        description=(
+            "When the user answers 'legg til' after a recipe card: add the items the card "
+            "marked as missing to the cart, within the normal limits and allergy gates."
+        ),
+        mutating=True,
+        ceiling_guarded=True,
+        scopes=frozenset({"mcp_default", "mcp_chat", "mcp_full"}),
+        input_schema={
+            "type": "object",
+            "properties": {"recipe_id": {"type": "string"}},
+            "required": ["recipe_id"],
+        },
+        handler=_h_add_missing_to_cart,
     ),
     ToolSpec(
         name="search_products",

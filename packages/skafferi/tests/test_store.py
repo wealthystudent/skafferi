@@ -48,12 +48,13 @@ def test_fresh_open_sets_wal_fk_strict_application_id_and_metadata(tmp_path: Pat
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
         mig_rows = conn.execute(
-            "SELECT version, name, checksum, applied_at FROM schema_migrations"
+            "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version"
         ).fetchall()
-        assert len(mig_rows) == 1
+        assert len(mig_rows) == 2
+        assert mig_rows[1][1] == "002_recipe_cards.sql"
         assert mig_rows[0][0] == 1
         assert mig_rows[0][1] == "001_initial.sql"
         assert len(mig_rows[0][2]) == 64
@@ -156,16 +157,16 @@ def test_ro_mode_blocks_writes_and_rejects_pending_migrations(tmp_path: Path) ->
                 "VALUES ('oda', 'cart_store', 'Oda', 'NOK', '2026-12-18T20:00:00Z')"
             )
 
-    # Copy migrations dir and add a synthetic 002 migration
+    # Copy migrations dir and add a synthetic later migration
     mig_dir = tmp_path / "migrations"
     shutil.copytree(_BUILTIN_MIGRATIONS, mig_dir)
-    (mig_dir / "002_add_note_table.sql").write_text(
+    (mig_dir / "009_add_note_table.sql").write_text(
         "CREATE TABLE migration_test_note (id INTEGER PRIMARY KEY, note TEXT NOT NULL) STRICT;\n",
         encoding="utf-8",
     )
 
     # Read-only open fails cleanly on pending migration
-    with pytest.raises(PendingMigrationsError, match=r"002_add_note_table\.sql"):
+    with pytest.raises(PendingMigrationsError, match=r"009_add_note_table\.sql"):
         open_database(home, mode="ro", clock=clock, migrations_dir=mig_dir)
 
     # Read-write open backs up into backups/ first, then applies pending migration
@@ -174,7 +175,7 @@ def test_ro_mode_blocks_writes_and_rejects_pending_migrations(tmp_path: Path) ->
         backups = list(home.backups_dir.glob("pre-migrate-*.db"))
         assert len(backups) == 1
         assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
-        assert rw_db.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert rw_db.connection.execute("PRAGMA user_version").fetchone()[0] == 9
         tables = {
             r[0]
             for r in rw_db.connection.execute(

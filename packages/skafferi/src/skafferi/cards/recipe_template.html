@@ -1,0 +1,64 @@
+<!doctype html><html lang="nb"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:"><title>{{TITLE}}</title>
+<style>
+:root{--fg:var(--foreground,#e8e8ea);--mu:var(--muted-foreground,#9a9aa3);--ln:var(--border,rgba(128,128,128,.25));--ac:var(--primary,#3b82f6);--on:var(--primary-foreground,#fff);--wn:color-mix(in srgb,var(--warning,#d99a2b) 62%,var(--fg));--tip:color-mix(in srgb,var(--success,#3fa66a) 72%,var(--fg))}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;color:var(--fg);font:16px/1.5 var(--font-sans,system-ui,sans-serif)}
+h1{font-size:25px;line-height:1.15;letter-spacing:-.02em;margin:0;text-wrap:balance}
+h2{font-size:17px;line-height:1.3;margin:0 0 6px}
+h3{font-size:14px;font-weight:600;color:var(--mu);margin:0 0 2px}
+p{margin:0}ul,ol{list-style:none;margin:0;padding:0}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--ln);border-radius:var(--radius,10px);min-height:44px;padding:0 16px;cursor:pointer}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.mu{color:var(--mu)}.num{font-variant-numeric:tabular-nums}
+.lead{color:var(--mu);margin-top:8px;max-width:60ch}
+.meta{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;margin-top:12px}
+.meta button{margin-left:auto;border-color:var(--ac)}
+.cols{display:grid;gap:26px;margin-top:22px}
+@media(min-width:660px){.cols{grid-template-columns:minmax(220px,5fr) 8fr;gap:36px}}
+.g+.g{margin-top:16px}
+.g li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--ln)}
+.g li span:last-child{color:var(--mu);text-align:right}
+.g .miss{color:var(--wn)}
+.note{margin-top:12px;font-size:14px;line-height:1.45;color:var(--mu)}.note b{font-weight:400;color:var(--wn)}
+.st{display:grid;grid-template-columns:44px 1fr;margin-left:-8px;padding-bottom:6px;cursor:pointer}
+.st button{width:44px;min-height:44px;padding:0;border:0;display:grid;place-items:center;align-self:start;margin-top:-9px}
+.st i{font-style:normal;width:26px;height:26px;border-radius:50%;border:1.5px solid var(--ln);display:grid;place-items:center;font-size:13px;line-height:1}
+.st .b{padding-bottom:8px}
+.st.on i{background:var(--ac);border-color:var(--ac);color:var(--on)}.st.on .b{opacity:.42}
+.tip{display:block;margin-top:3px;font-size:14px;line-height:1.45;color:var(--tip)}
+b.a{font-weight:600}
+.bar{display:flex;gap:4px;margin:16px 0 20px}.bar i{flex:1;height:4px;border-radius:2px;background:var(--ln)}.bar i.f{background:var(--ac)}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.big{min-height:250px}.big .t{font-size:21px;line-height:1.48;margin-top:6px;max-width:34em}
+.big .tip{font-size:16px;margin-top:10px}
+.big button{margin-top:18px}.go{border-color:var(--ac)}.end{border-color:var(--tip);color:var(--tip)}
+.nav{display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-top:18px}.nav button{min-height:54px}
+.nav .p{background:var(--ac);border-color:var(--ac);color:var(--on);font-weight:600}
+</style></head><body><main id="app"></main>
+<script type="application/json" id="recipe">
+{{RECIPE_JSON}}
+</script>
+<script>
+const R=JSON.parse(document.getElementById("recipe").textContent),app=document.getElementById("app"),N=R.steps.length;
+let done={},cur=-1,tm={};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const txt=s=>esc(s).replace(/\*\*(.+?)\*\*/g,'<b class="a num">$1</b>');
+const tip=s=>s.tip?`<span class="tip">${esc(s.tip)}</span>`:"";
+const left=i=>Math.max(0,Math.ceil((tm[i]-Date.now())/1000)),clock=s=>Math.floor(s/60)+":"+String(s%60).padStart(2,"0");
+const first=()=>R.steps.findIndex((_,i)=>!done[i]);
+function card(){const f=first(),n=Object.values(done).filter(Boolean).length,m=R.groups.flatMap(g=>g.items).filter(x=>x.missing).map(x=>x.name.toLowerCase());
+return`<h1>${esc(R.title)}</h1><p class="lead">${esc(R.lead)}</p><div class="meta num"><span>${R.minutes} min</span><span>${esc(R.portions)}</span><button data-cook>${n&&f>0?"Fortsett fra steg "+(f+1):"Start kokemodus"}</button></div>
+<div class="cols"><section><h2>Ingredienser</h2>${R.groups.map(g=>`<div class="g">${g.name?`<h3>${esc(g.name)}</h3>`:""}<ul>${g.items.map(x=>`<li><span class="${x.missing?"miss":""}">${esc(x.name)}</span><span class="num">${esc(x.amount)}</span></li>`).join("")}</ul></div>`).join("")}${m.length?`<p class="note"><b>Mangler trolig: ${esc(m.length>1?m.slice(0,-1).join(", ")+" og "+m.at(-1):m[0])}.</b> Svar «legg til», så havner det i kurven.</p>`:""}</section>
+<section><h2 style="margin-bottom:14px">Slik gjør du</h2><ol>${R.steps.map((s,i)=>`<li class="st ${done[i]?"on":""}" data-s="${i}"><button data-d="${i}" aria-pressed="${!!done[i]}" aria-label="Steg ${i+1} ferdig"><i class="num">${done[i]?"✓":i+1}</i></button><div class="b">${txt(s.text)}${tip(s)}</div></li>`).join("")}</ol></section></div>`}
+function cook(){const s=R.steps[cur],r=tm[cur],l=r&&left(cur),o=Object.keys(tm).filter(i=>i!=cur);
+return`<div class="top"><h2 style="margin:0">${esc(R.title)}</h2><button data-x>Avslutt</button></div><div class="bar">${R.steps.map((_,i)=>`<i class="${done[i]||i==cur?"f":""}"></i>`).join("")}</div>
+<div class="big"><span class="mu num">Steg ${cur+1} av ${N}</span><p class="t">${txt(s.text)}</p>${tip(s)}${s.minutes?`<button class="num ${r?(l?"go":"end"):""}" data-t>${r?(l?clock(l)+" igjen, stopp":"Tiden er ute, nullstill"):"Start "+s.minutes+" min"}</button>`:""}${o.map(i=>`<div class="mu num" style="margin-top:10px">Steg ${+i+1}: ${left(i)?clock(left(i))+" igjen":"tiden er ute"}</div>`).join("")}</div>
+<div class="nav"><button data-n="-1" ${cur?"":"disabled"}>Forrige</button><button class="p" data-n="1">${cur<N-1?"Ferdig, neste":"Ferdig, server"}</button></div>`}
+function draw(){const a=document.activeElement,k=a&&a!==document.body&&Object.entries(a.dataset||{})[0];app.innerHTML=cur<0?card():cook();if(k){const e=app.querySelector(`[data-${k[0]}="${k[1]}"]`);e&&e.focus({preventScroll:true})}}
+function step(d){if(d>0){done[cur]=true;cur=cur<N-1?cur+1:-1}else if(cur>0)cur--;draw()}
+app.addEventListener("click",e=>{const b=e.target.closest("button"),d=b&&b.dataset;if(d&&"cook"in d){if(first()<0)done={};cur=first()}else if(d&&"x"in d)cur=-1;else if(d&&"t"in d){if(tm[cur])delete tm[cur];else tm[cur]=Date.now()+R.steps[cur].minutes*6e4}else if(d&&d.n)return step(+d.n);else{const s=e.target.closest("[data-s]");if(!s)return;done[s.dataset.s]=!done[s.dataset.s]}draw()});
+document.addEventListener("keydown",e=>{if(cur<0)return;if(["ArrowRight","l","j"].includes(e.key))step(1);else if(["ArrowLeft","h","k"].includes(e.key))step(-1);else if(e.key=="Escape"){cur=-1;draw()}});
+setInterval(()=>{if(cur>=0&&Object.keys(tm).length)draw()},1000);
+draw();
+</script></body></html>

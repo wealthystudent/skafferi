@@ -684,6 +684,29 @@ def scan_lexicon_allergens(
     )
 
 
+def text_hits_rule(text: str, rule: AllergenRuleSpec) -> bool | None:
+    """Whether free text (an ingredient line) hits a hard rule; None when text cannot tell.
+
+    Department rules cannot be judged from free text, so callers must fail closed on None.
+    """
+    folded = fold_text(text)
+    if rule.match_on == "eu14":
+        if rule.eu14_code is None:
+            return None
+        return any(g.code is rule.eu14_code and g.matches(folded) for g in _EU14_LEXICON)
+    if rule.match_on == "dept":
+        return None
+    pattern = fold_text(rule.pattern).strip()
+    if not pattern:
+        return False
+    lex = _NON_EU14_LEXICONS.get(pattern)
+    if lex is not None:
+        return lex.matches(folded)
+    if len(pattern) <= 4:
+        return re.search(rf"\b{re.escape(pattern)}\b", folded) is not None
+    return pattern in folded
+
+
 def _gtin_matches_for_claim(
     level: AllergenLevel,
     claim_gtin: str | None,

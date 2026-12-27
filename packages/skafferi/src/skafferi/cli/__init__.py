@@ -36,6 +36,7 @@ from skafferi.cli.commands_ops import (
     cmd_token,
     cmd_version,
 )
+from skafferi.cli.commands_recipes import add_recipes_parser, cmd_recipes
 from skafferi.cli.import_v1 import build_import_v1_parser, run_import_v1_command
 from skafferi.cli.runners import (
     EXIT_CONFIG,
@@ -236,6 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_card.add_argument("--sku-id", type=int, default=None)
     p_card.add_argument("--replacing", default="")
     p_card.add_argument("--html", action="store_true")
+    add_recipes_parser(sub)
     p_log = sub.add_parser("log", help="Show recent action_log entries")
     p_log.add_argument("--limit", type=int, default=30)
     sub.add_parser("healthcheck", help="Check serve lease, DB readability, and /health")
@@ -359,6 +361,8 @@ def run_cli(
             return cmd_status(args, home=home, runners=runners)
         if args.cmd == "card":
             return cmd_card(args, home=home, runners=runners)
+        if args.cmd == "recipes":
+            return cmd_recipes(args, home=home, runners=runners)
         if args.cmd == "log":
             return cmd_log(args, home=home, runners=runners)
         if args.cmd == "healthcheck":

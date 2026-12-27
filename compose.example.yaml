@@ -16,5 +16,10 @@ services:
       # After `docker compose run --rm skafferi init` and setting [mcp] bind = "0.0.0.0:8767",
       # uncomment the line below to enable hard mode (read-only config.toml inside container):
       # - ${SKAFFERI_DATA_DIR:-/var/lib/skafferi}/config.toml:/data/config.toml:ro
+      # Recipe pages for html_render: readable by the assistant on the host (owner 10001, 0755).
+      - ${SKAFFERI_CARDS_HOST_DIR:-/var/lib/skafferi-cards}:/cards
+    environment:
+      SKAFFERI_CARDS_DIR: /cards
+      SKAFFERI_CARDS_HOST_DIR: ${SKAFFERI_CARDS_HOST_DIR:-/var/lib/skafferi-cards}
     ports:
       - "127.0.0.1:8767:8767"

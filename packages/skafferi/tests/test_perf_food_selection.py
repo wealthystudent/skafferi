@@ -328,7 +328,8 @@ async def test_food_selection_hot_paths_avoid_n_plus_one_and_return_rich_cards(
         q_search, res_search = await _call_and_count(
             "search_recipes", {"query": "laks", "limit": 20, "include_store": False}
         )
-        assert q_search <= 10, f"search_recipes regressed to {q_search} SQL queries"
+        # The loose lookup (aliases, ingredients, categories) adds a fixed catalogue and week read.
+        assert q_search <= 13, f"search_recipes regressed to {q_search} SQL queries"
         assert res_search.structured_content is not None  # type: ignore[attr-defined]
         search_rows = res_search.structured_content["results"]  # type: ignore[attr-defined]
         assert len(search_rows) == 20

@@ -1,0 +1,16 @@
+# User unit: the assistant host writes recipe cards with the Claude subscription.
+# Install: cp to ~/.config/systemd/user/, then `systemctl --user enable --now skafferi-recipe-writer`.
+[Unit]
+Description=skafferi recipe writer
+After=default.target
+
+[Service]
+Type=exec
+# How the worker reaches the queue; the default talks to the compose container.
+Environment="SKAFFERI_CMD=docker exec -i skafferi-skafferi-1 skafferi"
+ExecStart=/usr/bin/python3 %h/Repositories/oida-v2/tools/recipe_writer.py
+Restart=always
+RestartSec=30s
+
+[Install]
+WantedBy=default.target
