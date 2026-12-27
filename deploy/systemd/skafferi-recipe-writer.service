@@ -8,6 +8,8 @@ After=default.target
 Type=exec
 # How the worker reaches the queue; the default talks to the compose container.
 Environment="SKAFFERI_CMD=docker exec -i skafferi-skafferi-1 skafferi"
+# claude and opencode are usually user installs; systemd does not read your shell profile.
+Environment="PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/usr/bin/python3 %h/Repositories/oida-v2/tools/recipe_writer.py
 Restart=always
 RestartSec=30s
