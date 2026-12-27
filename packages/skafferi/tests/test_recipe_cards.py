@@ -144,6 +144,16 @@ def test_lookup_words_categories_and_aliases(query: str, rid: str) -> None:
     assert res.recipe_ids == (rid,)
 
 
+def test_planned_dish_wins_a_tie() -> None:
+    catalog = (
+        LookupRecipe("r-wok", "Nudelwok med grønnsaker og egg"),
+        LookupRecipe("r-laks-wok", "Laksefilet med asiatisk pesto og nudelwok"),
+    )
+    res = find_recipes("nudelwok", today=_TODAY, catalog=catalog, week={_TODAY: "r-wok"})
+    assert res.recipe_ids == ("r-wok",)
+    assert find_recipes("nudelwok", today=_TODAY, catalog=catalog, week={}).kind == "choices"
+
+
 def test_lookup_choices_and_none() -> None:
     soups = find_recipes("soup", today=_TODAY, catalog=_CATALOG, week=_WEEK)
     assert soups.kind == "choices"
