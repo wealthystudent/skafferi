@@ -11,7 +11,7 @@ from pathlib import Path
 
 from skafferi.cards.recipe_page import estimate_height, render_recipe_page, write_page
 from skafferi.cli.runners import EXIT_OK, CliRunners, emit_output
-from skafferi.config.home import Home
+from skafferi.config.home import Home, resolve_cards_dirs
 from skafferi.services.guards import ServiceError
 from skafferi.services.recipes import summary_line
 from skafferi.store.recipe_cards import list_written_recipe_ids
@@ -144,7 +144,7 @@ def cmd_recipes(args: argparse.Namespace, *, home: Home, runners: CliRunners) ->
                     as_json=as_json,
                 )
                 return EXIT_OK
-            out = Path(args.out) if args.out else home.root / "cards"
+            out = Path(args.out) if args.out else resolve_cards_dirs(home)[0]
             path = write_page(
                 render_recipe_page(shown.shown),
                 out,
