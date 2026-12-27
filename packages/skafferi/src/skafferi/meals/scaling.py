@@ -83,7 +83,7 @@ def compute_dinner_needs(
     skus: Mapping[SkuId, MealSkuInfo],
     calendar: PresenceCalendar,
     *,
-    default_portions: float = 4.0,
+    default_portions: float | None = None,
     residuals: Sequence[PantryResidual] = (),
     pantry_units_milli: Mapping[str, int] | None = None,
     pantry_confirmed_milli: Mapping[str, int] | None = None,
@@ -111,10 +111,9 @@ def compute_dinner_needs(
         portions = (
             entry.portions
             if entry.portions is not None
-            else (
-                calendar.present_portions(entry.plan_date)
-                if calendar.resolve(entry.plan_date).source != "default"
-                else default_portions
+            else calendar.dinner_portions(
+                entry.plan_date,
+                default_portions if default_portions is not None else recipe.default_portions,
             )
         )
         is_own = recipe.source == "own"

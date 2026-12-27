@@ -95,6 +95,16 @@ _CARD_LABELS_NB: Final[dict[str, str]] = {
     "notify_deadline_1h_body": "Frist {time}. Sjekk handlekurven før bestillingen låses.",
     "notify_fallback_title": "Reservekurv klar",
     "notify_fallback_body": "Satte sammen en reservekurv med basisvarer og middager før fristen.",
+    "notify_unbought_title": "Mangler i bestillingen",
+    "notify_unbought_body": "Middagen {days} er ikke dekket. Legg den til før {time}.",
+    "notify_missed_title": "Middag uten mat",
+    "notify_missed_body": "Leveringen {date} kommer for sent til middagen {days}.",
+    "notify_blocked_title": "Allergi i bestillingen",
+    "notify_blocked_body": "Bestillingen har {items}, som bryter en av reglene deres. Ta det ut.",
+    "notify_fallback_failed_title": "Handlekurven trenger deg",
+    "notify_fallback_failed_body": (
+        "Handlekurven ble ikke klar av seg selv. Sjekk den før fristen."
+    ),
     "notify_dinner_title": "Kveldens middag",
     "notify_thaw_title": "Husk å tine",
     "notify_budget_title": "Budsjettvarsel",
@@ -125,6 +135,7 @@ _REASON_TEMPLATES_NB: Final[dict[str, str]] = {
     # presence
     "presence.away_clock_paused": "Bortreist: forbruksklokken er satt på pause",
     "presence.covered_no_dinner": "Middag dekket på annen måte",
+    "presence.partly_home": "Skalert for dem som er hjemme ({headcount} personer)",
     "presence.guest_headcount_scaled": "Skalert for gjester ({headcount} personer)",
     "presence.cycle_skipped": "Leveringsperioden hoppes over",
     "presence.special_event_excluded": "Engangshendelse er utelatt fra vanlig forbruk",
@@ -167,6 +178,7 @@ _REASON_TEMPLATES_NB: Final[dict[str, str]] = {
     "composer.unpriced_unlocked_dropped": "Utelatt fordi prisen er ukjent under maksgrense",
     "composer.trimmed_for_budget": "Fjernet for å holde seg under budsjettet",
     "composer.low_price_coverage": "Lav prisdekning ({priced_share_pct} % av varene har pris)",
+    "composer.line_capped": "{item}: trenger {needed}, grensen per vare er {max_qty}",
     "composer.locked_line_sold_out": "Låst middagsvare er utsolgt: {item}",
     "composer.substitution_target_sold_out": "Beholder {original} fordi {target} er utsolgt",
     # cart_sync
@@ -181,6 +193,7 @@ _REASON_TEMPLATES_NB: Final[dict[str, str]] = {
     "cart_sync.sku_sold_out": "Varen er utsolgt: {item}",
     "cart_sync.allergen_blocked": "Sperret av sikkerhets- eller allergiregel",
     "cart_sync.human_edit_preserved": "Beholdt ditt valg ({quantity})",
+    "cart_sync.ceiling_exceeded_held": "Over beløpsgrensen; kurven står som den var",
     "cart_sync.mass_empty_retained": "Kurven er nesten tom; venter før den bygges opp igjen",
     "cart_sync.drift_detected": "Handlekurven ble endret underveis; prøver på nytt ved neste sjekk",
     "cart_sync.partial_write_failure": "Noen endringer kunne ikke lagres hos butikken",

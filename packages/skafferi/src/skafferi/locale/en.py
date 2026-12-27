@@ -95,6 +95,16 @@ _CARD_LABELS_EN: Final[dict[str, str]] = {
     "notify_deadline_1h_body": "Cutoff at {time}. Check your cart before it locks.",
     "notify_fallback_title": "Fallback cart ready",
     "notify_fallback_body": "Built a staples and dinner cart ahead of the deadline.",
+    "notify_unbought_title": "Not in your order",
+    "notify_unbought_body": "Dinner on {days} is not covered. Add it before {time}.",
+    "notify_missed_title": "Dinner without food",
+    "notify_missed_body": "The delivery on {date} comes too late for dinner on {days}.",
+    "notify_blocked_title": "Allergy in your order",
+    "notify_blocked_body": "Your order holds {items}, against a household rule. Take it out.",
+    "notify_fallback_failed_title": "Cart needs you",
+    "notify_fallback_failed_body": (
+        "The cart could not be made ready on its own. Check it before the deadline."
+    ),
     "notify_dinner_title": "Tonight's dinner",
     "notify_thaw_title": "Remember to thaw",
     "notify_budget_title": "Budget check",
@@ -127,6 +137,7 @@ _REASON_TEMPLATES_EN: Final[dict[str, str]] = {
     # presence
     "presence.away_clock_paused": "Away: consumption clock paused",
     "presence.covered_no_dinner": "Dinner covered elsewhere",
+    "presence.partly_home": "Scaled for those at home ({headcount} people)",
     "presence.guest_headcount_scaled": "Scaled for guests ({headcount} people)",
     "presence.cycle_skipped": "Delivery cycle skipped",
     "presence.special_event_excluded": "Special event excluded from normal consumption",
@@ -169,6 +180,7 @@ _REASON_TEMPLATES_EN: Final[dict[str, str]] = {
     "composer.unpriced_unlocked_dropped": "Dropped because price is unknown under hard ceiling",
     "composer.trimmed_for_budget": "Removed to stay within budget",
     "composer.low_price_coverage": "Low price coverage ({priced_share_pct}% of items priced)",
+    "composer.line_capped": "{item}: {needed} needed, the per-line limit is {max_qty}",
     "composer.locked_line_sold_out": "Locked dinner item sold out: {item}",
     "composer.substitution_target_sold_out": "Keeping {original} because {target} is sold out",
     # cart_sync
@@ -183,6 +195,7 @@ _REASON_TEMPLATES_EN: Final[dict[str, str]] = {
     "cart_sync.sku_sold_out": "Item is sold out: {item}",
     "cart_sync.allergen_blocked": "Blocked by safety or allergy rule",
     "cart_sync.human_edit_preserved": "Preserved your quantity ({quantity})",
+    "cart_sync.ceiling_exceeded_held": "Over the spending limit; the cart is left as it was",
     "cart_sync.mass_empty_retained": "Cart is mostly empty; pausing rebuild",
     "cart_sync.drift_detected": "Cart changed concurrently; retry on next check",
     "cart_sync.partial_write_failure": "Some changes could not be saved at the store",

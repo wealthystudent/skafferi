@@ -164,7 +164,21 @@ async def apply_cart(
     # Step 4: Human-edit detection & protection
     standing = ctx.store.read_standing_baseline(plan.household_id, plan.store_key, ctx.cycle_id)
     existing_edits = ctx.store.read_human_edits(plan.household_id, plan.store_key, ctx.cycle_id)
-    detection = detect_human_edits(standing, live, existing_edits)
+    wanted = frozenset(
+        dl.sku_id for dl in plan.desired_lines if plan.source == "compose" and dl.quantity_milli > 0
+    )
+    detection = detect_human_edits(standing, live, existing_edits, wanted)
+    if detection.mass_empty and plan.authority in ("local_cli", "confirmed_code"):
+        # The household confirmed the rebuild, so the emptied lines are no longer standing.
+        live_keys = {(ln.sku_id, ln.group_ref) for ln in live.lines if ln.quantity_milli > 0}
+        standing = {key: qty for key, qty in standing.items() if key in live_keys}
+        in_cart = {sku_id for sku_id, _group in live_keys}
+        existing_edits = {
+            sku_id: edit
+            for sku_id, edit in existing_edits.items()
+            if edit[0] == "removed" or sku_id in in_cart
+        }
+        detection = detect_human_edits(standing, live, existing_edits, wanted)
     if detection.mass_empty:
         if plan.source == "compose":
             reason = Reason("cart_sync.mass_empty_retained")

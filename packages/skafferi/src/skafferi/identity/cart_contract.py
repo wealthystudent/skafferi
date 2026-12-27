@@ -72,6 +72,7 @@ class CartWritePlan:
     idempotency_key: str | None
     args_sha256: str | None
     dry_run: bool
+    proposal_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

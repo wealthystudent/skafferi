@@ -34,6 +34,7 @@ REASON_CODES: Final[frozenset[str]] = frozenset(
         "composer.trimmed_for_budget",
         "composer.low_price_coverage",
         "composer.locked_line_sold_out",
+        "composer.line_capped",
         "composer.substitution_target_sold_out",
     }
 )

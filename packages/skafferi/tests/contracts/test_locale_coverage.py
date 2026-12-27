@@ -60,6 +60,7 @@ _SAMPLE_PARAMS = {
     "text": "historisk tekst",
     "headcount": 4,
     "cap": 2,
+    "needed": 30,
     "minimum": 1,
     "replacement": "Alternativ melk",
     "dinner": "Fiskesuppe",

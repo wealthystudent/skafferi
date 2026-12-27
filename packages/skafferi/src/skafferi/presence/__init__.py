@@ -43,6 +43,7 @@ REASON_CODES: Final[frozenset[str]] = frozenset(
         "presence.away_clock_paused",
         "presence.covered_no_dinner",
         "presence.guest_headcount_scaled",
+        "presence.partly_home",
         "presence.cycle_skipped",
         "presence.special_event_excluded",
     }

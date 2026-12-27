@@ -1546,6 +1546,9 @@ def test_phase6_packaging_artifacts_and_mat_prompt_canonical_v2() -> None:
                 "horizon_days",
                 "use_soon_items",
                 "recent_stock_check",
+                "cycle_skipped",
+                "cycle_horizon_days",
+                "dinners_without_ingredients",
             }, f"Unexpected identifier `{token}` in mcp_plan section"
 
     for token in re.findall(r"`([a-z][a-z0-9_]+)(?:\([^`]*\))?`", retro_section):

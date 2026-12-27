@@ -4,13 +4,16 @@
 
 import hashlib
 import json
+import math
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from skafferi.identity.allergens import AllergenVerdict, Eu14Allergen
 from skafferi.identity.household import HouseholdRule, RuleKind, RuleMatchOn, RuleSeverity
 from skafferi.identity.ids import HouseholdId, SkuId, StoreKey
+from skafferi.identity.quantity import CORE_PACK_UNITS, Dimension, Quantity
 from skafferi.identity.taxonomy import Dept, RawCategoryContext, Storage
 from skafferi.meals.editing import resolve_edit_ingredient
 from skafferi.meals.fallback import plan_fallback
@@ -23,12 +26,27 @@ from skafferi.meals.models import (
     MealSkuInfo,
     RecipeIngredient,
     RecipeRecord,
+    RecurringMealRecord,
 )
 from skafferi.presence import PresenceCalendar
-from skafferi.presence.models import Occasion, PresenceSlotRecord
 from skafferi.providers.context import ProviderHandle
+from skafferi.services.cycles import (
+    BOUGHT_BY_KEY,
+    BOUGHT_PORTIONS_KEY,
+    MAX_HORIZON_DAYS,
+    CycleWindow,
+    bought_portions,
+    cycle_for_dinner,
+    is_dinner_wanted,
+    list_week_dinners,
+    list_weekly_orders,
+    load_presence_calendar,
+    resolve_cycle_window,
+    usual_cycle_days,
+)
 from skafferi.services.guards import ServiceError, ServiceGuards
 from skafferi.store.cart_repo import (
+    SqliteCartSyncStore,
     evaluate_skus_hard_rules,
     get_sku_by_id,
     get_skus_by_ids,
@@ -38,27 +56,57 @@ from skafferi.store.db import Database
 from skafferi.store.domain_repo import (
     StoredDinnerPlanRow,
     StoredRecipe,
+    get_active_schedule_override,
     get_dinner_page_row,
     get_dinner_plan_row,
     get_dinner_plan_with_recipe,
     get_recipe,
     get_recipes_by_ids,
-    list_active_presence_slots,
+    list_active_recurring_meals,
     list_active_rules,
     list_active_settings,
-    list_dinner_plan_cycle,
-    list_dinner_plan_with_recipes_cycle,
+    list_dinner_plan_range,
     list_dinner_plan_with_recipes_range,
     mark_dinner_cooked,
     rate_dinner_plan_row,
     search_stored_recipes,
+    unmark_recipe_used,
     upsert_dinner_page_row,
     upsert_dinner_plan_row,
+    upsert_presence_slot,
     upsert_recipe,
     upsert_written_recipe,
+    with_swaps,
 )
 from skafferi.store.poll_state import is_capability_probed_ok
-from skafferi.store.sql import SQL_REPLAY_RECIPES_ALL, SQL_SKU_LIST_FOR_STORE
+from skafferi.store.sql import (
+    SQL_DINNER_PAGES_FORGET_REF,
+    SQL_DINNER_PAGES_LIST_OURS,
+    SQL_REPLAY_RECIPES_ALL,
+    SQL_SKU_LIST_FOR_STORE,
+)
+
+_NOT_COOKING: Final[tuple[str, ...]] = ("skipped", "dropped")
+_MAX_PORTIONS: Final[float] = 100.0
+# The deterministic planner avoids repeating what was on the table this recently.
+_RECENT_DINNER_DAYS: Final[int] = 28
+# Without an order for this long, the household shops somewhere else.
+_ORDERS_ONLINE_DAYS: Final[int] = 14
+
+
+def _checked_portions(raw: object) -> float | None:
+    if raw is None:
+        return None
+    try:
+        portions = float(str(raw))
+    except ValueError:
+        portions = 0.0
+    if not 0.0 < portions <= _MAX_PORTIONS:
+        raise ServiceError(
+            "meals.invalid_portions",
+            f"Portions must be above 0 and at most {_MAX_PORTIONS:g}, got {raw!r}",
+        )
+    return portions
 
 
 def _parse_recipe_ingredients(
@@ -82,6 +130,136 @@ def _parse_recipe_ingredients(
             )
         )
     return tuple(out)
+
+
+def _selection_date(item: Mapping[str, object]) -> date:
+    raw = item.get("plan_date")
+    try:
+        return raw if isinstance(raw, date) else date.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise ServiceError(
+            "meals.invalid_date", f"plan_date must be an ISO date, not {raw!r}"
+        ) from exc
+
+
+def _checked_ingredients(raw: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Ingredients as they are stored; one that could never be bought is refused, not ignored."""
+    out: list[dict[str, object]] = []
+    for idx, item in enumerate(raw):
+        entry = dict(item)
+        sku_id = entry.get("sku_id")
+        if isinstance(sku_id, str) and sku_id.strip().isdecimal():
+            sku_id = int(sku_id)
+        if isinstance(sku_id, bool) or not (sku_id is None or isinstance(sku_id, int)):
+            raise ServiceError(
+                "meals.invalid_ingredient", f"Ingredient {idx + 1}: sku_id must be an integer"
+            )
+        entry["sku_id"] = sku_id
+        for key in ("portion_quantity_milli", "measure_per_portion_milli", "quantity"):
+            value = entry.get(key)
+            if value is None:
+                entry.pop(key, None)
+            elif (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ServiceError(
+                    "meals.invalid_ingredient", f"Ingredient {idx + 1}: {key} must be above zero"
+                )
+            elif key != "quantity":
+                entry[key] = round(value)
+        out.append(entry)
+    return out
+
+
+_UNIT_WORDS: Final[dict[str, tuple[Dimension, int]]] = {
+    **CORE_PACK_UNITS,
+    "gram": CORE_PACK_UNITS["g"],
+    "kilo": CORE_PACK_UNITS["kg"],
+    "liter": CORE_PACK_UNITS["l"],
+    "stykk": CORE_PACK_UNITS["stk"],
+    "stykker": CORE_PACK_UNITS["stk"],
+    "ss": (Dimension.VOLUME, 15_000),
+    "ts": (Dimension.VOLUME, 5_000),
+}
+_PACK_WORDS: Final = frozenset({"pack", "packs", "pk", "pakke", "pakker"})
+# A bag this heavy holds many pieces.
+_BULK_MASS_MILLI: Final[int] = 1_000_000
+
+
+def _packs_needed(entry: Mapping[str, object], sold_as: Quantity | None) -> float | None:
+    """How many packs "600 g" or "2 packs" of a product is, when that can be told."""
+    amount = entry.get("quantity")
+    if not isinstance(amount, (int, float)):
+        return None
+    unit = str(entry.get("unit") or "pack").strip().lower().rstrip(".")
+    if unit in _PACK_WORDS:
+        return float(amount)
+    if unit not in _UNIT_WORDS:
+        raise ServiceError(
+            "meals.invalid_ingredient",
+            f"Unknown unit {unit!r}: use pack, stk, g, kg, ml, cl, dl, l, ss or ts",
+        )
+    dimension, factor = _UNIT_WORDS[unit]
+    if sold_as is None:
+        return float(amount) if dimension is Dimension.COUNT else None
+    if dimension is sold_as.dimension:
+        return amount * factor / sold_as.amount_milli
+    if dimension is Dimension.COUNT:
+        if sold_as.dimension is Dimension.MASS and sold_as.amount_milli >= _BULK_MASS_MILLI:
+            return 1.0  # six potatoes are not six bags
+        return amount / sold_as.pack_count
+    if sold_as.dimension is Dimension.COUNT:
+        return None
+    # A decilitre of rice is about a hundred grams: close enough to pick a pack.
+    return amount * factor / sold_as.amount_milli
+
+
+_PACK_SIZE_RE: Final = re.compile(
+    r"\s*\b(?:\d+\s*[x\u00d7]\s*)?\d+(?:[.,]\d+)?\s*(?:mg|g|kg|ml|cl|dl|l|stk|pk|pcs)\b"
+)
+
+
+def _without_size(concept_key: str) -> str:
+    """The same product in another pack size is still the same kind of product."""
+    return _PACK_SIZE_RE.sub("", concept_key).strip()
+
+
+def _packs_after_swap(
+    item: Mapping[str, object], was: Quantity | None, now: Quantity | None, *, is_own: bool
+) -> int | None:
+    """What the recipe needs per portion, counted in packs of the product swapped in."""
+    raw = item.get("portion_quantity_milli")
+    if (
+        not isinstance(raw, (int, float))
+        or was is None
+        or now is None
+        or was.dimension is not now.dimension
+        # A whole pack per portion is how the store writes what it could not convert.
+        or (raw >= 1000 and not is_own)
+    ):
+        return None
+    return max(1, round(raw * was.amount_milli / now.amount_milli))
+
+
+def _ingredient_to_replace(
+    ingredients: Sequence[RecipeIngredient],
+    skus: Mapping[SkuId, MealSkuInfo],
+    wanted: SkuId,
+) -> SkuId | None:
+    """Which recipe ingredient a named product stands in for, if that is clear."""
+    target = skus.get(wanted)
+    if target is None or any(ing.sku_id == wanted for ing in ingredients):
+        return None
+    known = [(ing, skus[ing.sku_id]) for ing in ingredients if ing.sku_id in skus]
+    kind = _without_size(target.concept_key)
+    same_kind = [ing.sku_id for ing, sku in known if _without_size(sku.concept_key) == kind]
+    if same_kind:
+        return same_kind[0]
+    same_dept = [ing.sku_id for ing, sku in known if sku.dept == target.dept and not ing.is_basic]
+    return same_dept[0] if len(same_dept) == 1 else None
 
 
 class MealsService:
@@ -145,23 +323,29 @@ class MealsService:
         self,
         *,
         cycle_anchor_on: date | None = None,
-        days: int = 7,
+        days: int | None = None,
     ) -> tuple[date, tuple[tuple[StoredDinnerPlanRow, StoredRecipe | None], ...]]:
         now = self._guards.clock.now()
         on = now.astimezone(self._guards.timezone).date()
-        anchor = cycle_anchor_on or on
-        joined = list_dinner_plan_with_recipes_cycle(self._db, self.household_id, anchor)
-        if not joined:
-            joined = list_dinner_plan_with_recipes_range(
-                self._db, self.household_id, anchor, anchor + timedelta(days=max(1, days) - 1)
-            )
-        return anchor, joined
+        anchor = cycle_anchor_on or self._active_window(on).anchor_on
+        return anchor, list_week_dinners(
+            self._db, household_id=self.household_id, anchor=anchor, days=days
+        )
+
+    def _active_window(self, on: date) -> CycleWindow:
+        return resolve_cycle_window(
+            self._db,
+            household_id=self.household_id,
+            store_key=self._store_key,
+            on=on,
+            override=get_active_schedule_override(self._db, self.household_id, on=on),
+        )
 
     def show_dinners(
         self,
         *,
         cycle_anchor_on: date | None = None,
-        days: int = 7,
+        days: int | None = None,
         preloaded: tuple[date, tuple[tuple[StoredDinnerPlanRow, StoredRecipe | None], ...]]
         | None = None,
     ) -> dict[str, object]:
@@ -373,13 +557,25 @@ class MealsService:
             recipe_map: dict[str, RecipeRecord] = {}
             sku_info_map: dict[SkuId, MealSkuInfo] = {}
 
+            days = [_selection_date(item) for item in selections]
+            anchor_by_date = self._anchors_for(days, cycle_anchor_on, on=on)
+            calendar = load_presence_calendar(
+                self._db,
+                household_id=self.household_id,
+                start_on=min(days, default=on),
+                end_on=max(days, default=on),
+                now=now,
+            )
             for item in selections:
-                p_date = date.fromisoformat(str(item["plan_date"]))
+                p_date = _selection_date(item)
                 existing = get_dinner_plan_row(self._db, self.household_id, p_date)
                 if (
                     not person_chose
                     and existing is not None
-                    and (existing.chosen_by == "household" or existing.status == "skipped")
+                    and (
+                        existing.chosen_by == "household"
+                        or existing.status in ("skipped", "cooked")
+                    )
                 ):
                     preserved_dates.append(p_date.isoformat())
                     continue
@@ -388,11 +584,27 @@ class MealsService:
                 if raw_status == "skipped":
                     validated.append((p_date, None, None, "skipped"))
                     continue
+                if raw_status not in ("proposed", "accepted"):
+                    raise ServiceError(
+                        "meals.invalid_status",
+                        f"A dinner can be planned or skipped here, not {raw_status!r}",
+                    )
 
-                rid = str(item["recipe_id"])
+                raw_rid = item.get("recipe_id")
+                if not isinstance(raw_rid, str) or not raw_rid.strip():
+                    raise ServiceError(
+                        "meals.recipe_required", f"No recipe_id for {p_date.isoformat()}"
+                    )
+                rid = raw_rid.strip()
                 rec = get_recipe(self._db, self.household_id, rid)
                 if rec is None:
                     raise ServiceError("meals.recipe_not_found", f"Recipe {rid!r} not found")
+                if not person_chose and rec.liked == -1:
+                    raise ServiceError(
+                        "meals.recipe_disliked",
+                        f"The household never wants {rec.title!r} again",
+                        details={"recipe_id": rid},
+                    )
                 verdict, issues = self._recipe_allergen_verdict(rec, now=now)
                 if verdict is not AllergenVerdict.ALLOW:
                     raise ServiceError(
@@ -401,12 +613,8 @@ class MealsService:
                         details={"recipe_id": rid, "verdict": verdict.value, "issues": issues},
                     )
 
-                portions_raw = item.get("portions")
-                portions = (
-                    float(str(portions_raw))
-                    if portions_raw is not None
-                    else (rec.default_portions or 4.0)
-                )
+                # NULL portions follow the headcount for that evening (Spec 03 §5.3).
+                portions = _checked_portions(item.get("portions"))
                 ings = _parse_recipe_ingredients(rec.ingredients)
                 skus_batch = get_skus_by_ids(self._db, [ing.sku_id for ing in ings])
                 for ing in ings:
@@ -440,25 +648,33 @@ class MealsService:
 
             # Arrange freshness across planner-chosen non-skipped dinners.
             if not person_chose and len(recipe_map) >= 2:
-                non_skipped = [
-                    DinnerPlanEntry(
-                        plan_date=d,
-                        cycle_anchor_on=cycle_anchor_on,
-                        recipe_id=rid,
-                        status=st,
-                        portions=p or 4.0,
-                        chosen_by=chosen_by,
+                by_date: dict[date, DinnerPlanEntry] = {}
+                # What arrives with one delivery cannot swap evenings with the next.
+                for anchor in sorted(set(anchor_by_date.values())):
+                    arranged, _thaw = arrange_freshness(
+                        [
+                            DinnerPlanEntry(
+                                plan_date=d,
+                                cycle_anchor_on=anchor,
+                                recipe_id=rid,
+                                status=st,
+                                portions=p,
+                                chosen_by=chosen_by,
+                            )
+                            for d, rid, p, st in validated
+                            if rid is not None and st != "skipped" and anchor_by_date[d] == anchor
+                        ],
+                        recipe_map,
+                        sku_info_map,
+                        cycle_anchor_on=anchor,
+                        max_prep_by_date={
+                            d: limit
+                            for d, *_rest in validated
+                            if (limit := calendar.resolve(d).max_prep_minutes) is not None
+                        },
                     )
-                    for d, rid, p, st in validated
-                    if rid is not None and st != "skipped"
-                ]
-                arranged, _thaw = arrange_freshness(
-                    non_skipped,
-                    recipe_map,
-                    sku_info_map,
-                    cycle_anchor_on=cycle_anchor_on,
-                )
-                by_date = {e.plan_date: e for e in arranged}
+                    by_date.update({e.plan_date: e for e in arranged})
+                stated_portions = {d: p for d, _rid, p, _st in validated}
                 rebuilt: list[
                     tuple[
                         date, str | None, float | None, Literal["proposed", "accepted", "skipped"]
@@ -467,7 +683,7 @@ class MealsService:
                 for d, v_rid, v_p, v_st in validated:
                     if d in by_date:
                         e = by_date[d]
-                        rebuilt.append((d, e.recipe_id, e.portions, v_st))
+                        rebuilt.append((d, e.recipe_id, stated_portions[d], v_st))
                     else:
                         rebuilt.append((d, v_rid, v_p, v_st))
                 validated = rebuilt
@@ -477,7 +693,7 @@ class MealsService:
                     self._db,
                     household_id=self.household_id,
                     plan_date=v_date,
-                    cycle_anchor_on=cycle_anchor_on,
+                    cycle_anchor_on=anchor_by_date[v_date],
                     recipe_id=v_rid,
                     status=v_st,
                     portions=v_portions,
@@ -490,6 +706,20 @@ class MealsService:
                 "cycle_anchor_on": cycle_anchor_on.isoformat(),
                 "planned_dates": planned_dates,
                 "preserved_dates": preserved_dates,
+                # Before the stated delivery: these belong to an earlier cart.
+                "earlier_cycle_dates": sorted(
+                    d.isoformat() for d, a in anchor_by_date.items() if a < cycle_anchor_on
+                ),
+                # Two or more usual rounds: each week gets its own delivery.
+                "later_cycle_dates": sorted(
+                    d.isoformat() for d, a in anchor_by_date.items() if a > cycle_anchor_on
+                ),
+                # Planned anyway, but nobody eats at home: these are not bought.
+                "not_needed_dates": [
+                    d.isoformat()
+                    for d, _rid, _p, st in validated
+                    if st != "skipped" and not calendar.resolve(d).dinner_needed
+                ],
             }
 
         return await self._guards.run_mutating(
@@ -504,6 +734,59 @@ class MealsService:
             },
             idempotency_key=idempotency_key,
         )
+
+    def _anchors_for(self, days: Sequence[date], anchor: date, *, on: date) -> dict[date, date]:
+        """The cycle each dinner is bought for: `anchor`, or one before or after it."""
+        too_late = [d for d in days if (d - anchor).days >= MAX_HORIZON_DAYS]
+        if too_late:
+            raise ServiceError(
+                "meals.outside_cycle",
+                f"{max(too_late).isoformat()} is more than {MAX_HORIZON_DAYS} days after "
+                f"{anchor.isoformat()}; plan it with a later cycle_anchor_on",
+            )
+        usual = usual_cycle_days(
+            self._db,
+            household_id=self.household_id,
+            store_key=self._store_key,
+            anchor=anchor,
+            on=on,
+        )
+        # Ten days can be one long round, but two whole rounds are two deliveries.
+        is_split = any((d - anchor).days + 1 >= 2 * usual for d in days)
+        out = {
+            d: anchor + timedelta(days=(d - anchor).days // usual * usual) if is_split else anchor
+            for d in days
+        }
+        early = [d for d in days if d < anchor]
+        if early:
+            active = self._active_window(on)
+            is_active = active.planned and active.covers(min(early))
+            out.update(dict.fromkeys(early, active.anchor_on if is_active else min(early)))
+        return out
+
+    def _reopen_evening(self, day: date, *, now: datetime) -> bool:
+        """Choosing a dinner for an evening marked away or out means someone cooks after all."""
+        calendar = load_presence_calendar(
+            self._db, household_id=self.household_id, start_on=day, end_on=day, now=now
+        )
+        if calendar.resolve(day).dinner_needed:
+            return False
+        usual = PresenceCalendar((), calendar.members, at=now).resolve(day)
+        upsert_presence_slot(
+            self._db,
+            household_id=self.household_id,
+            slot_date=day,
+            dinner_needed=True,
+            adults_home=usual.adults_home,
+            kids_home=usual.kids_home,
+            max_prep_minutes=None,
+            occasion="normal",
+            confidence=1.0,
+            evidence=["stated:dinner_chosen"],
+            source="stated",
+            now=now,
+        )
+        return True
 
     async def edit_dinner(
         self,
@@ -523,7 +806,32 @@ class MealsService:
 
         async def _run(now: datetime, on: date, _limits: object) -> dict[str, object]:
             existing = get_dinner_plan_row(self._db, self.household_id, plan_date)
-            cycle_anchor = existing.cycle_anchor_on if existing is not None else on
+            _checked_portions(portions)
+            if existing is None and recipe_id is None and status is None:
+                raise ServiceError(
+                    "meals.not_found", f"No dinner planned for {plan_date.isoformat()}"
+                )
+            cycle_anchor = (
+                existing.cycle_anchor_on
+                if existing is not None
+                else cycle_for_dinner(
+                    self._db,
+                    household_id=self.household_id,
+                    store_key=self._store_key,
+                    active=self._active_window(on),
+                    plan_date=plan_date,
+                    on=on,
+                )
+            )
+            only_rating = (
+                existing is not None
+                and rating is not None
+                and recipe_id is None
+                and status is None
+                and portions is None
+                and ingredient_sku_id is None
+                and ingredient_query is None
+            )
             resolved_rid = (
                 recipe_id
                 if recipe_id is not None
@@ -534,35 +842,46 @@ class MealsService:
                 if status is not None
                 else cast(DinnerStatus, existing.status if existing is not None else "accepted")
             )
+            if status is None and recipe_id is not None and resolved_status in _NOT_COOKING:
+                # Picking a dinner for a skipped evening brings it back.
+                resolved_status = "accepted"
             resolved_portions = (
-                portions if portions is not None else (existing.portions if existing else 4.0)
+                portions if portions is not None else (existing.portions if existing else None)
             )
-
-            if resolved_rid is not None and resolved_status != "skipped":
-                rec = get_recipe(self._db, self.household_id, resolved_rid)
-                if rec is None:
-                    raise ServiceError(
-                        "meals.recipe_not_found", f"Recipe {resolved_rid!r} not found"
-                    )
-                verdict, issues = self._recipe_allergen_verdict(rec, now=now)
-                if verdict is not AllergenVerdict.ALLOW:
-                    raise ServiceError(
-                        "meals.allergen_blocked",
-                        f"Recipe {rec.title!r} blocked by hard allergen rules ({verdict.value})",
-                        details={
-                            "recipe_id": resolved_rid,
-                            "verdict": verdict.value,
-                            "issues": issues,
-                        },
-                    )
 
             ingredient_echo: dict[str, object] | None = None
             warning_code: str | None = None
             adjustments: dict[str, object] = {}
-            if existing is not None and existing.adjustments_json:
+            if (
+                existing is not None
+                and existing.adjustments_json
+                and existing.recipe_id == resolved_rid
+            ):
                 parsed_adj = json.loads(existing.adjustments_json)
                 if isinstance(parsed_adj, dict):
                     adjustments = parsed_adj
+
+            if (
+                existing is not None
+                and not only_rating
+                and existing.recipe_id is not None
+                and existing.recipe_id == resolved_rid
+                and existing.status != "cooked"
+            ):
+                already = bought_portions(
+                    self._db,
+                    household_id=self.household_id,
+                    store_key=self._store_key,
+                    row=existing,
+                    recipe=get_recipe(self._db, self.household_id, existing.recipe_id),
+                )
+                if already is not None:
+                    adjustments[BOUGHT_PORTIONS_KEY] = already.portions
+                    if already.purchase_id is not None:
+                        adjustments[BOUGHT_BY_KEY] = already.purchase_id
+                else:
+                    adjustments.pop(BOUGHT_PORTIONS_KEY, None)
+                    adjustments.pop(BOUGHT_BY_KEY, None)
 
             if ingredient_sku_id is not None or ingredient_query is not None:
                 if resolved_rid is None:
@@ -646,21 +965,96 @@ class MealsService:
                 }
                 if match.warning is not None:
                     warning_code = match.warning.code
-                adjustments["ingredient_override"] = ingredient_echo
+                replaced = _ingredient_to_replace(
+                    recipe_record.ingredients, sku_info_map, match.sku_id
+                )
+                ingredient_echo["replaces_sku_id"] = int(replaced) if replaced else None
+                swaps = adjustments.get("ingredient_swaps")
+                swaps = dict(swaps) if isinstance(swaps, dict) else {}
+                if match.sku_id in {ing.sku_id for ing in recipe_record.ingredients}:
+                    # Back to what the recipe says.
+                    swaps.pop(str(int(match.sku_id)), None)
+                else:
+                    # Without a counterpart in the recipe it is bought in addition.
+                    swap: dict[str, object] = {
+                        "sku_id": int(match.sku_id),
+                        "name": match.canonical_name,
+                    }
+                    swapped_out = get_sku_by_id(self._db, replaced) if replaced else None
+                    if swapped_out is not None and stored_sku is not None:
+                        item = next(
+                            i for i in target_rec.ingredients if i.get("sku_id") == replaced
+                        )
+                        per_portion = _packs_after_swap(
+                            item,
+                            swapped_out.quantity,
+                            stored_sku.quantity,
+                            is_own=target_rec.source == "own",
+                        )
+                        if per_portion is not None:
+                            swap["portion_quantity_milli"] = per_portion
+                    swaps[str(int(replaced or match.sku_id))] = swap
+                adjustments["ingredient_swaps"] = swaps
 
-            upsert_dinner_plan_row(
-                self._db,
-                household_id=self.household_id,
-                plan_date=plan_date,
-                cycle_anchor_on=cycle_anchor,
-                recipe_id=resolved_rid,
-                status=resolved_status,
-                portions=resolved_portions,
-                chosen_by="household",
-                adjustments=adjustments or None,
-                rating=rating,
-                now=now,
-            )
+            if resolved_rid is not None and resolved_status not in _NOT_COOKING and not only_rating:
+                rec = get_recipe(self._db, self.household_id, resolved_rid)
+                if rec is None:
+                    raise ServiceError(
+                        "meals.recipe_not_found", f"Recipe {resolved_rid!r} not found"
+                    )
+                # What will be cooked that evening counts, with the household's own choices.
+                verdict, issues = self._recipe_allergen_verdict(
+                    with_swaps(rec, json.dumps(adjustments)), now=now
+                )
+                if verdict is not AllergenVerdict.ALLOW:
+                    raise ServiceError(
+                        "meals.allergen_blocked",
+                        f"Recipe {rec.title!r} blocked by hard allergen rules ({verdict.value})",
+                        details={
+                            "recipe_id": resolved_rid,
+                            "verdict": verdict.value,
+                            "issues": issues,
+                        },
+                    )
+
+            presence_reopened = False
+            if recipe_id is not None and plan_date >= on and resolved_status not in _NOT_COOKING:
+                presence_reopened = self._reopen_evening(plan_date, now=now)
+
+            if not only_rating:
+                newly_cooked = resolved_status == "cooked" and (
+                    existing is None or existing.status != "cooked"
+                )
+                upsert_dinner_plan_row(
+                    self._db,
+                    household_id=self.household_id,
+                    plan_date=plan_date,
+                    cycle_anchor_on=cycle_anchor,
+                    recipe_id=resolved_rid,
+                    status="accepted" if newly_cooked else resolved_status,
+                    portions=resolved_portions,
+                    chosen_by="household",
+                    adjustments=adjustments or None,
+                    now=now,
+                )
+                if newly_cooked:
+                    mark_dinner_cooked(
+                        self._db, household_id=self.household_id, plan_date=plan_date, now=now
+                    )
+                elif (
+                    existing is not None
+                    and existing.status == "cooked"
+                    and existing.recipe_id is not None
+                    and resolved_status in _NOT_COOKING
+                ):
+                    # The evening was taken for cooked, but it was not.
+                    unmark_recipe_used(
+                        self._db,
+                        household_id=self.household_id,
+                        recipe_id=existing.recipe_id,
+                        now=now,
+                    )
+            still_planned: list[str] = []
             if rating is not None:
                 rate_dinner_plan_row(
                     self._db,
@@ -669,12 +1063,22 @@ class MealsService:
                     rating=rating,
                     now=now,
                 )
+                if rating == "never" and resolved_rid is not None:
+                    still_planned = self._drop_disliked(
+                        resolved_rid,
+                        on=on,
+                        eaten_on=plan_date if plan_date <= on else None,
+                        now=now,
+                    )
             return {
                 "plan_date": plan_date.isoformat(),
                 "recipe_id": resolved_rid,
                 "status": resolved_status,
                 "portions": resolved_portions,
                 "rating": rating,
+                # The household picked these itself, so they stay until it says otherwise.
+                "still_planned_dates": still_planned,
+                "presence_reopened": presence_reopened,
                 "ingredient_echo": ingredient_echo,
                 "warning_code": warning_code,
             }
@@ -694,6 +1098,61 @@ class MealsService:
                 "ingredient_query": ingredient_query,
             },
             idempotency_key=idempotency_key,
+        )
+
+    def _drop_disliked(
+        self, recipe_id: str, *, on: date, eaten_on: date | None, now: datetime
+    ) -> list[str]:
+        """Clear a disliked recipe from planner evenings ahead; return those the household chose."""
+        kept: list[str] = []
+        for row in list_dinner_plan_range(self._db, self.household_id, on, on + timedelta(days=60)):
+            if row.plan_date == eaten_on:
+                continue
+            if row.recipe_id != recipe_id or row.status not in ("proposed", "accepted"):
+                continue
+            if row.chosen_by == "household":
+                kept.append(row.plan_date.isoformat())
+                continue
+            self._drop_planner_dinner(row, now=now)
+        return kept
+
+    def clear_blocked_dinners(self, *, dry_run: bool = False) -> dict[str, list[str]]:
+        """After a new allergy rule: drop unsafe planner dinners, report the household's own."""
+        now = self._guards.clock.now()
+        on = now.astimezone(self._guards.timezone).date()
+        dropped: list[str] = []
+        kept: list[str] = []
+        is_safe: dict[tuple[str, str | None], bool] = {}
+        for row, rec in list_dinner_plan_with_recipes_range(
+            self._db, self.household_id, on, on + timedelta(days=60)
+        ):
+            if rec is None or row.status not in ("proposed", "accepted"):
+                continue
+            key = (rec.recipe_id, row.adjustments_json)
+            if key not in is_safe:
+                verdict, _issues = self._recipe_allergen_verdict(rec, now=now)
+                is_safe[key] = verdict is AllergenVerdict.ALLOW
+            if is_safe[key]:
+                continue
+            if row.chosen_by == "household":
+                kept.append(row.plan_date.isoformat())
+                continue
+            if not dry_run:
+                self._drop_planner_dinner(row, now=now)
+            dropped.append(row.plan_date.isoformat())
+        return {"dropped_dates": dropped, "still_planned_dates": kept}
+
+    def _drop_planner_dinner(self, row: StoredDinnerPlanRow, *, now: datetime) -> None:
+        upsert_dinner_plan_row(
+            self._db,
+            household_id=self.household_id,
+            plan_date=row.plan_date,
+            cycle_anchor_on=row.cycle_anchor_on,
+            recipe_id=None,
+            status="dropped",
+            portions=None,
+            chosen_by="planner",
+            now=now,
         )
 
     async def save_own_dinner(
@@ -716,15 +1175,35 @@ class MealsService:
             raise ServiceError("meals.invalid_title", "Dinner title must be non-empty")
         slug = hashlib.sha256(cleaned_title.casefold().encode()).hexdigest()[:12]
         rid = recipe_id or f"own:{slug}"
+        checked = _checked_ingredients(ingredients)
+        if not math.isfinite(base_portions) or base_portions <= 0:
+            raise ServiceError("meals.invalid_portions", "base_portions must be above zero")
+        if prep_minutes is not None and prep_minutes < 0:
+            raise ServiceError("meals.invalid_prep_minutes", "prep_minutes must be >= 0")
 
         async def _run(now: datetime, _on: date, _limits: object) -> dict[str, object]:
+            sku_ids = [SkuId(s) for i in checked if isinstance(s := i["sku_id"], int)]
+            skus = get_skus_by_ids(self._db, sku_ids)
+            unknown = sorted(set(sku_ids) - set(skus))
+            if unknown:
+                raise ServiceError(
+                    "sku.not_found",
+                    f"Unknown sku_id: {', '.join(str(int(s)) for s in unknown)}",
+                )
+            for entry in checked:
+                sku_id = entry["sku_id"]
+                if not isinstance(sku_id, int) or "portion_quantity_milli" in entry:
+                    continue
+                packs = _packs_needed(entry, skus[SkuId(sku_id)].quantity)
+                if packs is not None:
+                    entry["portion_quantity_milli"] = max(1, round(packs * 1000 / base_portions))
             stored = upsert_recipe(
                 self._db,
                 household_id=self.household_id,
                 recipe_id=rid,
                 source="own",
                 title=cleaned_title,
-                ingredients=ingredients,
+                ingredients=checked,
                 prep_minutes=prep_minutes,
                 kinds=kinds,
                 base_portions=base_portions,
@@ -816,6 +1295,35 @@ class MealsService:
             handler=_run,
         )
 
+    def has_no_food(self, row: StoredDinnerPlanRow, recipe: StoredRecipe | None) -> bool:
+        """A cart was made for this dinner, but no order brought it.
+
+        A household that never orders online buys its own dinners some other way.
+        """
+        if not SqliteCartSyncStore(self._db).is_composed(
+            self.household_id, self._store_key, row.cycle_anchor_on.isoformat()
+        ):
+            return False
+        if (
+            bought_portions(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                row=row,
+                recipe=recipe,
+            )
+            is not None
+        ):
+            return False
+        return row.chosen_by != "household" or bool(
+            list_weekly_orders(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                since=row.plan_date - timedelta(days=_ORDERS_ONLINE_DAYS),
+            )
+        )
+
     async def record_cooking_event(
         self,
         *,
@@ -823,8 +1331,23 @@ class MealsService:
         actor: Literal["mcp", "scheduler", "cli", "system"] = "scheduler",
     ) -> dict[str, object]:
         async def _run(now: datetime, _on: date, _limits: object) -> dict[str, object]:
-            cooked = mark_dinner_cooked(
-                self._db, household_id=self.household_id, plan_date=plan_date, now=now
+            joined = get_dinner_plan_with_recipe(self._db, self.household_id, plan_date)
+            row = joined[0] if joined is not None else None
+            if joined is not None and actor == "scheduler" and self.has_no_food(*joined):
+                return {"plan_date": plan_date.isoformat(), "cooked": False}
+            calendar = load_presence_calendar(
+                self._db,
+                household_id=self.household_id,
+                start_on=plan_date,
+                end_on=plan_date,
+                now=now,
+            )
+            cooked = (
+                row is not None
+                and is_dinner_wanted(row, calendar)
+                and mark_dinner_cooked(
+                    self._db, household_id=self.household_id, plan_date=plan_date, now=now
+                )
             )
             return {"plan_date": plan_date.isoformat(), "cooked": cooked}
 
@@ -839,7 +1362,7 @@ class MealsService:
     async def sync_dinner_pages(
         self,
         *,
-        cycle_anchor_on: date,
+        cycle_anchor_on: date | None = None,
         actor: Literal["mcp", "scheduler", "cli", "system"] = "scheduler",
     ) -> dict[str, object]:
         """Sync store dinner pages strictly when DinnerPages capability probe passed."""
@@ -855,15 +1378,29 @@ class MealsService:
 
         pages_api = self._provider.dinner_pages
 
-        async def _run(now: datetime, _on: date, _limits: object) -> dict[str, object]:
-            planned = list_dinner_plan_cycle(self._db, self.household_id, cycle_anchor_on)
+        async def _run(now: datetime, on: date, _limits: object) -> dict[str, object]:
+            window = self._active_window(on)
+            anchor = cycle_anchor_on or window.anchor_on
+            calendar = load_presence_calendar(
+                self._db,
+                household_id=self.household_id,
+                start_on=min(on, anchor),
+                end_on=anchor + timedelta(days=MAX_HORIZON_DAYS),
+                now=now,
+            )
             synced = 0
-            for entry in planned:
-                if entry.recipe_id is None or entry.status in ("skipped", "dropped"):
+            wanted: set[tuple[str, str]] = set()
+            # Planning next week leaves the pages for the rest of this one.
+            before = list_dinner_plan_with_recipes_range(
+                self._db, self.household_id, on, anchor - timedelta(days=1)
+            )
+            for entry, rec in (
+                *before,
+                *list_week_dinners(self._db, household_id=self.household_id, anchor=anchor),
+            ):
+                if rec is None or entry.plan_date < on or not is_dinner_wanted(entry, calendar):
                     continue
-                rec = get_recipe(self._db, self.household_id, entry.recipe_id)
-                if rec is None:
-                    continue
+                wanted.add((entry.plan_date.isoformat(), rec.recipe_id))
                 existing = get_dinner_page_row(
                     self._db, self.household_id, entry.plan_date, rec.recipe_id
                 )
@@ -891,7 +1428,7 @@ class MealsService:
                     plan_date=entry.plan_date,
                     recipe_id=rec.recipe_id,
                     store_key=self._store_key,
-                    cycle_anchor_on=cycle_anchor_on,
+                    cycle_anchor_on=entry.cycle_anchor_on,
                     list_ref=page.list_ref,
                     title=page.title,
                     description=page.description,
@@ -901,7 +1438,23 @@ class MealsService:
                     now=now,
                 )
                 synced += 1
-            return {"synced": synced, "skipped": False}
+            removed = 0
+            last_day = max((day for day, _rid in wanted), default=anchor.isoformat())
+            for day, recipe_id, list_ref in self._db.connection.execute(
+                SQL_DINNER_PAGES_LIST_OURS, (str(self.household_id), on.isoformat())
+            ).fetchall():
+                if (str(day), str(recipe_id)) in wanted or str(day) > max(
+                    last_day, (window.end_on - timedelta(days=1)).isoformat()
+                ):
+                    continue
+                await pages_api.delete_page(str(list_ref))
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        SQL_DINNER_PAGES_FORGET_REF,
+                        (str(self.household_id), str(day), str(recipe_id)),
+                    )
+                removed += 1
+            return {"synced": synced, "removed": removed, "skipped": False}
 
         return await self._guards.run_mutating(
             actor=actor,
@@ -915,41 +1468,41 @@ class MealsService:
         *,
         cycle_anchor_on: date,
         horizon_days: int = 7,
+        delivery_on: date | None = None,
         actor: Literal["mcp", "scheduler", "cli", "system"] = "scheduler",
     ) -> dict[str, object]:
-        """Run F1/F5 deterministic dinner fallback planner with zero LLM involvement."""
+        """Fill open evenings of a cycle deterministically, with zero LLM involvement (F1/F5).
+
+        Evenings before `delivery_on` stay open: the food for them would arrive too late.
+        """
 
         async def _run(now: datetime, on: date, _limits: object) -> dict[str, object]:
             settings = list_active_settings(self._db, self.household_id)
             raw_dpw = settings.get("dinners_per_week", 5)
             dinners_per_week = int(str(raw_dpw)) if isinstance(raw_dpw, (int, float)) else 5
 
-            slot_rows = list_active_presence_slots(
+            end_on = cycle_anchor_on + timedelta(days=max(1, horizon_days))
+            # Dinners earlier in the round count towards how many a week has.
+            week_start = min(cycle_anchor_on, end_on)
+            # Evenings that have already passed cannot be planned any more.
+            start_on = min(max(cycle_anchor_on, delivery_on or on, on), end_on)
+            calendar = load_presence_calendar(
                 self._db,
                 household_id=self.household_id,
-                start_on=cycle_anchor_on,
-                end_on=cycle_anchor_on + timedelta(days=horizon_days - 1),
+                start_on=start_on,
+                end_on=end_on,
+                now=now,
             )
-            slot_records = [
-                PresenceSlotRecord(
-                    slot_date=date.fromisoformat(str(raw["slot_date"])),
-                    dinner_needed=bool(raw["dinner_needed"]),
-                    adults_home=int(str(raw["adults_home"])),
-                    kids_home=int(str(raw["kids_home"])),
-                    max_prep_minutes=(
-                        int(str(raw["max_prep_minutes"]))
-                        if raw["max_prep_minutes"] is not None
-                        else None
-                    ),
-                    occasion=cast(Occasion, str(raw["occasion"])),
-                    confidence=float(str(raw["confidence"])),
-                    source=cast(Literal["calendar", "stated"], str(raw["source"])),
-                    effective_from=now,
-                    effective_until=None,
+            recent: dict[str, date] = {
+                row.recipe_id: row.plan_date
+                for row in list_dinner_plan_range(
+                    self._db,
+                    self.household_id,
+                    start_on - timedelta(days=_RECENT_DINNER_DAYS),
+                    start_on - timedelta(days=1),
                 )
-                for raw in slot_rows
-            ]
-            calendar = PresenceCalendar(slot_records, at=now)
+                if row.recipe_id is not None and row.status not in _NOT_COOKING
+            }
 
             rec_rows = self._db.connection.execute(
                 SQL_REPLAY_RECIPES_ALL, {"household_id": str(self.household_id)}
@@ -959,6 +1512,8 @@ class MealsService:
             for r in rec_rows:
                 ings = _parse_recipe_ingredients(json.loads(str(r[4])))
                 all_sku_ids.update(i.sku_id for i in ings)
+                last_used = date.fromisoformat(str(r[9])) if r[9] is not None else None
+                recent_on = recent.get(str(r[0]))
                 recipes.append(
                     RecipeRecord(
                         recipe_id=str(r[0]),
@@ -970,7 +1525,9 @@ class MealsService:
                         base_portions=float(r[6]) if r[6] is not None else 4.0,
                         default_portions=float(r[7]) if r[7] is not None else 4.0,
                         times_used=int(r[8]),
-                        last_used_on=date.fromisoformat(str(r[9])) if r[9] is not None else None,
+                        last_used_on=max(
+                            (d for d in (last_used, recent_on) if d is not None), default=None
+                        ),
                         liked=int(r[10]) if r[10] is not None else None,
                     )
                 )
@@ -1016,51 +1573,83 @@ class MealsService:
                 )
                 for r in stored_rules
             )
-            existing_rows = list_dinner_plan_cycle(self._db, self.household_id, cycle_anchor_on)
+            # Rows count by date, whichever cycle they were planned under.
             existing_entries = tuple(
                 DinnerPlanEntry(
                     plan_date=row.plan_date,
                     cycle_anchor_on=row.cycle_anchor_on,
                     recipe_id=row.recipe_id,
                     status=cast(DinnerStatus, row.status),
+                    # Stated portions pin a dinner, so nothing already planned is moved here.
                     portions=row.portions or 4.0,
                     chosen_by=cast(
                         Literal["household", "planner", "fallback"] | None, row.chosen_by
                     ),
+                    rating=cast(DinnerRating | None, row.rating),
                 )
-                for row in existing_rows
+                for row in list_dinner_plan_range(
+                    self._db, self.household_id, week_start, end_on - timedelta(days=1)
+                )
+            )
+            taken = {
+                e.plan_date
+                for e in existing_entries
+                if e.status != "dropped" or e.chosen_by == "household"
+            }
+            recurring = tuple(
+                RecurringMealRecord(
+                    meal_id=str(raw["meal_id"]),
+                    name=str(raw["name"]),
+                    per_weekday={
+                        int(str(day)): str(meal)
+                        for day, meal in cast(Mapping[str, object], raw["per_weekday"]).items()
+                    },
+                    effective_from=now,
+                )
+                for raw in list_active_recurring_meals(self._db, self.household_id)
             )
 
             planned_entries, _thaw = plan_fallback(
-                delivery_on=cycle_anchor_on,
-                next_on=cycle_anchor_on + timedelta(days=max(1, horizon_days)),
+                delivery_on=start_on,
+                next_on=end_on,
                 recipes=safe_recipes,
                 skus=sku_info_map,
                 calendar=calendar,
                 rules=hh_rules,
                 existing_plan=existing_entries,
+                recurring_meals=recurring,
                 at=now,
                 dinners_per_week=dinners_per_week,
+                weeks_from=week_start,
             )
-            for entry in planned_entries:
-                if entry.chosen_by == "fallback":
-                    upsert_dinner_plan_row(
-                        self._db,
-                        household_id=self.household_id,
-                        plan_date=entry.plan_date,
-                        cycle_anchor_on=cycle_anchor_on,
-                        recipe_id=entry.recipe_id,
-                        status=entry.status,
-                        portions=entry.portions,
-                        chosen_by="fallback",
-                        now=now,
-                    )
+            added = [
+                e
+                for e in planned_entries
+                if e.chosen_by == "fallback"
+                and e.recipe_id is not None
+                and e.status == "proposed"
+                and e.plan_date not in taken
+            ]
+            for entry in added:
+                upsert_dinner_plan_row(
+                    self._db,
+                    household_id=self.household_id,
+                    plan_date=entry.plan_date,
+                    cycle_anchor_on=cycle_anchor_on,
+                    recipe_id=entry.recipe_id,
+                    status=entry.status,
+                    portions=entry.portions,
+                    chosen_by="fallback",
+                    now=now,
+                )
             return {
                 "cycle_anchor_on": cycle_anchor_on.isoformat(),
-                "planned_count": len(planned_entries),
-                "fallback_dates": [
-                    e.plan_date.isoformat() for e in planned_entries if e.chosen_by == "fallback"
-                ],
+                "planned_count": sum(
+                    1
+                    for e in planned_entries
+                    if e.recipe_id is not None and e.status not in _NOT_COOKING
+                ),
+                "fallback_dates": [e.plan_date.isoformat() for e in added],
             }
 
         return await self._guards.run_mutating(

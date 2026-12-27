@@ -583,6 +583,15 @@ SQL_HOUSEHOLD_SETTING_GET_ACTIVE: Final = (
     "WHERE household_id = ? AND key = ? AND effective_until IS NULL"
 )
 
+SQL_HOUSEHOLD_SETTING_AS_OF: Final = (
+    "SELECT setting_id, household_id, key, value_json, provenance, source, "
+    "       effective_from, effective_until, created_at "
+    "FROM household_setting "
+    "WHERE household_id = ? AND key = ? AND effective_from <= ? "
+    "  AND (effective_until IS NULL OR effective_until > ?) "
+    "ORDER BY effective_from DESC, setting_id DESC LIMIT 1"
+)
+
 # ---------------------------------------------------------------------------
 # Unified Purchases: purchase_event, purchase_line, purchase_line_removal, purchase_recipe
 # ---------------------------------------------------------------------------
@@ -1037,7 +1046,8 @@ SQL_CALENDAR_EVENT_UPDATE_RESET_CLASS: Final = (
 SQL_CALENDAR_EVENT_CLASSIFY: Final = (
     "UPDATE calendar_events "
     "SET classification = ?, classified_by = ?, classified_at = ?, "
-    "    affects_dinner = ?, guests_adults = ?, guests_children = ?, confidence = ? "
+    "    affects_dinner = ?, guests_adults = ?, guests_children = ?, confidence = ?, "
+    "    attribution_json = ? "
     "WHERE household_id = ? AND uid = ? AND tombstoned_at IS NULL"
 )
 
@@ -1524,6 +1534,15 @@ SQL_RECIPES_INCREMENT_USED: Final = (
     "WHERE household_id = ? AND recipe_id = ?"
 )
 
+SQL_RECIPES_DECREMENT_USED: Final = (
+    "UPDATE recipes "
+    "SET times_used = MAX(0, times_used - 1), updated_at = ?, last_used_on = ("
+    "    SELECT MAX(dp.plan_date) FROM dinner_plan dp "
+    "    WHERE dp.household_id = recipes.household_id AND dp.recipe_id = recipes.recipe_id "
+    "      AND dp.status = 'cooked') "
+    "WHERE household_id = ? AND recipe_id = ?"
+)
+
 SQL_DINNER_PLAN_UPSERT: Final = """\
 INSERT INTO dinner_plan (
     household_id, plan_date, cycle_anchor_on, recipe_id, status, rationale_json,
@@ -1537,8 +1556,21 @@ ON CONFLICT (household_id, plan_date) DO UPDATE SET
     portions         = excluded.portions,
     adjustments_json = excluded.adjustments_json,
     chosen_by        = excluded.chosen_by,
-    rating           = COALESCE(excluded.rating, dinner_plan.rating),
-    updated_at       = excluded.updated_at"""
+    rating           = CASE
+        WHEN dinner_plan.recipe_id IS excluded.recipe_id
+        THEN COALESCE(excluded.rating, dinner_plan.rating)
+        ELSE excluded.rating
+    END,
+    -- Planning the same dinner again is no change, so an order that bought it still counts.
+    updated_at       = CASE
+        WHEN dinner_plan.recipe_id IS excluded.recipe_id
+         AND dinner_plan.portions IS excluded.portions
+         AND dinner_plan.adjustments_json IS excluded.adjustments_json
+         AND dinner_plan.status IN ('proposed', 'accepted')
+         AND excluded.status IN ('proposed', 'accepted')
+        THEN dinner_plan.updated_at
+        ELSE excluded.updated_at
+    END"""
 
 SQL_DINNER_PLAN_GET: Final = (
     "SELECT plan_date, cycle_anchor_on, recipe_id, status, rationale_json, "
@@ -1605,7 +1637,7 @@ SQL_DINNER_PLAN_WITH_RECIPES_RANGE: Final = (
 )
 
 SQL_DINNER_PLAN_UPDATE_RATING: Final = (
-    "UPDATE dinner_plan SET rating = ?, updated_at = ? WHERE household_id = ? AND plan_date = ?"
+    "UPDATE dinner_plan SET rating = ? WHERE household_id = ? AND plan_date = ?"
 )
 
 SQL_DINNER_PLAN_UPDATE_STATUS: Final = (
@@ -1764,6 +1796,19 @@ SQL_CART_WRITE_LEDGER_LATEST_APPLIED: Final = (
     "LIMIT 1"
 )
 
+SQL_CART_WRITE_LEDGER_LATEST_COMPOSED_STATUS: Final = (
+    "SELECT status FROM cart_write_ledger "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ? AND source = 'compose' "
+    "ORDER BY rowid DESC LIMIT 1"
+)
+
+SQL_CART_WRITE_LEDGER_HAS_COMPOSED: Final = (
+    "SELECT 1 FROM cart_write_ledger "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ? AND source = 'compose' "
+    "  AND status IN ('applied', 'partial_failure') "
+    "LIMIT 1"
+)
+
 SQL_CART_WRITE_LEDGER_FIND_EXACT_UNBOUND: Final = (
     "SELECT write_id, household_id, store_key, cycle_id, proposal_id, principal_authority, "
     "       source, idempotency_key, snapshot_sha256, before_ownership_json, "
@@ -1821,6 +1866,10 @@ ON CONFLICT (household_id, store_key, cycle_id, sku_id) DO UPDATE SET
     agent_quantity_milli = excluded.agent_quantity_milli,
     human_quantity_milli = excluded.human_quantity_milli,
     acknowledged         = 0,
+    origin               = CASE
+        WHEN human_cart_edits.origin = 'desk'
+         AND human_cart_edits.human_quantity_milli IS excluded.human_quantity_milli
+        THEN 'desk' ELSE excluded.origin END,
     seen_at              = excluded.seen_at"""
 
 SQL_HUMAN_CART_EDITS_ACK_CYCLE: Final = (
@@ -1847,11 +1896,40 @@ ON CONFLICT (household_id, store_key, external_ref) DO UPDATE SET
     agent_removed_json = excluded.agent_removed_json,
     updated_at         = excluded.updated_at"""
 
-SQL_PURCHASE_EVENT_PLACED_AFTER: Final = (
-    "SELECT COUNT(*) "
+SQL_PURCHASE_EVENT_ORDERS_AFTER: Final = (
+    "SELECT purchase_id, status, occurred_on, COALESCE(ordered_at, known_at) "
     "FROM purchase_event "
-    "WHERE household_id = ? AND store_key = ? AND status <> 'cancelled' "
-    "  AND COALESCE(ordered_at, known_at) > ?"
+    "WHERE household_id = ? AND store_key = ? AND COALESCE(ordered_at, known_at) >= ?"
+)
+
+SQL_PURCHASE_LINES_OPEN_ORDERS: Final = (
+    "SELECT pl.sku_id, MIN(pe.occurred_on) "
+    "FROM purchase_event pe JOIN purchase_line pl ON pl.purchase_id = pe.purchase_id "
+    "WHERE pe.household_id = ? AND pe.status IN ('placed', 'amendable', 'in_flight') "
+    "  AND pe.occurred_on >= ? "
+    "GROUP BY pl.sku_id"
+)
+
+SQL_CART_WRITE_LEDGER_INTERRUPTED: Final = (
+    "SELECT write_id, before_ownership_json, target_ownership_json, created_at "
+    "FROM cart_write_ledger l "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ? "
+    "  AND status IN ('intent', 'in_flight', 'aborted') "
+    "  AND rowid = (SELECT MAX(rowid) FROM cart_write_ledger "
+    "               WHERE household_id = l.household_id AND store_key = l.store_key)"
+)
+
+SQL_PRESENCE_SLOTS_AS_OF: Final = (
+    "SELECT slot_date, dinner_needed, adults_home, kids_home, max_prep_minutes, "
+    "       occasion, confidence, source "
+    "FROM presence_slots "
+    "WHERE household_id = ? AND slot_date BETWEEN ? AND ? "
+    "  AND effective_from <= ? AND (effective_until IS NULL OR effective_until > ?) "
+    "ORDER BY slot_date ASC, source ASC"
+)
+
+SQL_HUMAN_CART_EDITS_DELETE_CYCLE: Final = (
+    "DELETE FROM human_cart_edits WHERE household_id = ? AND store_key = ? AND cycle_id = ?"
 )
 
 SQL_PURCHASE_EVENT_LIST_OPEN: Final = (
@@ -2108,19 +2186,174 @@ SQL_IMPLICIT_SIGNALS_GET_BY_ANCHOR: Final = (
     "LIMIT 1"
 )
 
-SQL_DINNER_PLAN_LATEST_CYCLE_IN_WINDOW: Final = (
-    "SELECT cycle_anchor_on, MAX(updated_at) AS latest_updated "
+SQL_DINNER_PLAN_CYCLES_IN_WINDOW: Final = (
+    "SELECT cycle_anchor_on, MAX(plan_date), MIN(updated_at), "
+    "       SUM(plan_date >= ? AND recipe_id IS NOT NULL "
+    "           AND status IN ('proposed', 'accepted')), "
+    "       SUM(plan_date >= ? AND recipe_id IS NOT NULL "
+    "           AND status IN ('proposed', 'accepted') AND chosen_by = 'household') "
     "FROM dinner_plan "
     "WHERE household_id = ? "
     "  AND cycle_anchor_on >= ? AND cycle_anchor_on <= ? "
-    "  AND status NOT IN ('dropped') "
+    "  AND status <> 'dropped' "
     "GROUP BY cycle_anchor_on "
-    "ORDER BY cycle_anchor_on DESC "
+    "ORDER BY cycle_anchor_on ASC"
+)
+
+SQL_CART_WRITTEN_CYCLES_IN_WINDOW: Final = (
+    "SELECT cp.cycle_anchor_on, MIN(cwl.created_at) "
+    "FROM cart_proposals cp "
+    "JOIN cart_write_ledger cwl "
+    "  ON cwl.household_id = cp.household_id AND cwl.store_key = cp.store_key "
+    " AND cwl.cycle_id = cp.cycle_id "
+    "WHERE cp.household_id = ? AND cp.store_key = ? "
+    "  AND cp.cycle_anchor_on >= ? AND cp.cycle_anchor_on <= ? "
+    "  AND cwl.source = 'compose' AND cwl.status IN ('applied', 'partial_failure') "
+    "GROUP BY cp.cycle_anchor_on "
+    "ORDER BY cp.cycle_anchor_on ASC"
+)
+
+# The cart as it was when the order was placed, and how much of it the order holds.
+SQL_CART_PROPOSAL_SHARE_IN_ORDER: Final = (
+    "SELECT cp.cycle_id, cp.horizon_days, COUNT(*), COUNT(pl.sku_id), "
+    "       EXISTS (SELECT 1 FROM cart_write_ledger wl "
+    "               WHERE wl.proposal_id = cp.proposal_id "
+    "                 AND wl.status IN ('applied', 'partial_failure')), "
+    "       cp.proposal_id "
+    "FROM proposal_lines l "
+    "JOIN cart_proposals cp ON cp.proposal_id = l.proposal_id "
+    "LEFT JOIN (SELECT DISTINCT sku_id FROM purchase_line WHERE purchase_id = ?) pl "
+    "  ON pl.sku_id = l.sku_id "
+    "WHERE l.proposal_id = ("
+    "    SELECT p.proposal_id FROM cart_proposals p "
+    "    WHERE p.household_id = ? AND p.store_key = ? AND p.dry_run = 0 "
+    "      AND p.item_count > 0 AND p.created_at <= ? "
+    # What was put in the cart counts before what was only drawn up.
+    "    ORDER BY EXISTS ("
+    "        SELECT 1 FROM cart_write_ledger wl "
+    "        WHERE wl.proposal_id = p.proposal_id "
+    "          AND wl.status IN ('applied', 'partial_failure')) DESC, p.proposal_id DESC "
+    "    LIMIT 1) "
+    "GROUP BY cp.proposal_id"
+)
+
+SQL_CART_PROPOSAL_STAPLES_OF_CYCLE: Final = (
+    "SELECT DISTINCT l.sku_id "
+    "FROM cart_write_ledger wl JOIN proposal_lines l ON l.proposal_id = wl.proposal_id "
+    "WHERE wl.household_id = ? AND wl.store_key = ? AND wl.cycle_id = ? "
+    "  AND wl.source = 'compose' AND wl.status = 'applied' AND l.layer = 'staple' "
+    "  AND wl.created_at <= ?"
+)
+
+SQL_CART_PROPOSAL_LATEST_APPLIED: Final = (
+    "SELECT cp.proposal_id, cp.horizon_days "
+    "FROM cart_write_ledger wl JOIN cart_proposals cp ON cp.proposal_id = wl.proposal_id "
+    "WHERE wl.household_id = ? AND wl.store_key = ? AND wl.cycle_id = ? "
+    "  AND wl.source = 'compose' AND wl.status IN ('applied', 'partial_failure') "
+    "ORDER BY wl.created_at DESC, cp.proposal_id DESC LIMIT 1"
+)
+
+SQL_CART_BASELINE_TOUCH_CYCLE: Final = (
+    "UPDATE cart_baseline SET written_at = ? "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ?"
+)
+
+SQL_DINNER_PAGES_LIST_OURS: Final = (
+    "SELECT plan_date, recipe_id, list_ref FROM dinner_pages "
+    "WHERE household_id = ? AND plan_date >= ? AND state = 'ours' AND list_ref IS NOT NULL"
+)
+
+SQL_DINNER_PAGES_FORGET_REF: Final = (
+    "UPDATE dinner_pages SET list_ref = NULL "
+    "WHERE household_id = ? AND plan_date = ? AND recipe_id = ?"
+)
+
+SQL_CART_PROPOSAL_CYCLE_HORIZON: Final = (
+    "SELECT cp.horizon_days "
+    "FROM cart_proposals cp "
+    "WHERE cp.household_id = ? AND cp.store_key = ? AND cp.cycle_id = ? "
+    "  AND (cp.dry_run = 0 OR EXISTS ("
+    "    SELECT 1 FROM cart_baseline cb WHERE cb.proposal_id = cp.proposal_id)) "
+    "ORDER BY cp.proposal_id DESC "
     "LIMIT 1"
 )
 
+SQL_CART_PROPOSAL_LATEST_ID: Final = (
+    "SELECT MAX(proposal_id) FROM cart_proposals WHERE household_id = ? AND store_key = ?"
+)
+
+SQL_PURCHASE_EVENT_MAIN_ORDERS_FROM: Final = (
+    "SELECT occurred_on, COALESCE(ordered_at, known_at), purchase_id, "
+    "       (SELECT COUNT(*) FROM purchase_line pl "
+    "        WHERE pl.purchase_id = purchase_event.purchase_id), "
+    "       is_special_event "
+    "FROM purchase_event "
+    "WHERE household_id = ? AND store_key = ? AND kind = 'main_order' "
+    "  AND status <> 'cancelled' "
+    "  AND (occurred_on IS NULL OR occurred_on >= ?) "
+    "ORDER BY occurred_on ASC, purchase_id ASC"
+)
+
+SQL_PURCHASE_EVENT_SET_SPECIAL: Final = (
+    "UPDATE purchase_event SET is_special_event = ? "
+    "WHERE household_id = ? AND purchase_id = ? AND is_special_event <> ?"
+)
+
+SQL_PURCHASE_EVENT_STORE_ORDERS_IN_RANGE: Final = (
+    "SELECT purchase_id, occurred_on "
+    "FROM purchase_event "
+    "WHERE household_id = ? AND kind IN ('main_order', 'top_up') "
+    "  AND occurred_on >= ? AND occurred_on <= ? "
+    "ORDER BY purchase_id ASC"
+)
+
+SQL_CART_BASELINE_LATEST_OTHER_CYCLE: Final = (
+    "SELECT cycle_id "
+    "FROM cart_baseline b "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id <> ? "
+    # What a later cart has replaced is no longer standing.
+    "  AND written_at >= COALESCE(("
+    "      SELECT MAX(created_at) FROM cart_write_ledger l "
+    "      WHERE l.household_id = b.household_id AND l.store_key = b.store_key "
+    "        AND l.source = 'compose' AND l.status = 'applied'), '') "
+    "ORDER BY written_at DESC, cycle_id DESC "
+    "LIMIT 1"
+)
+
+SQL_CART_WRITE_LEDGER_COUNT_CYCLE: Final = (
+    "SELECT COUNT(*) FROM cart_write_ledger "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ? "
+    "  AND status IN ('applied', 'partial_failure', 'rolled_back')"
+)
+
+SQL_HUMAN_CART_EDITS_COPY_CYCLE: Final = """\
+INSERT INTO human_cart_edits (
+    household_id, store_key, cycle_id, expected_delivery_on, sku_id, name_snapshot,
+    edit, agent_quantity_milli, human_quantity_milli, acknowledged, origin, seen_at
+)
+SELECT household_id, store_key, ?, expected_delivery_on, sku_id, name_snapshot,
+       edit, agent_quantity_milli, human_quantity_milli, acknowledged, origin, seen_at
+FROM human_cart_edits
+WHERE household_id = ? AND store_key = ? AND cycle_id = ? AND seen_at >= ?
+ON CONFLICT (household_id, store_key, cycle_id, sku_id) DO NOTHING"""
+
+SQL_CART_WRITE_LEDGER_LATEST_OTHER_CYCLE: Final = (
+    "SELECT cycle_id FROM cart_write_ledger "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id <> ? "
+    "  AND status IN ('applied', 'partial_failure') "
+    "ORDER BY created_at DESC LIMIT 1"
+)
+
+SQL_HUMAN_CART_EDITS_DELETE_SKU: Final = (
+    "DELETE FROM human_cart_edits "
+    "WHERE household_id = ? AND store_key = ? AND cycle_id = ? AND sku_id = ?"
+)
+
 SQL_DINNER_PLAN_LATEST_UPDATED_FOR_CYCLE: Final = (
-    "SELECT MAX(updated_at) FROM dinner_plan WHERE household_id = ? AND cycle_anchor_on = ?"
+    "SELECT MAX(updated_at) FROM dinner_plan "
+    "WHERE household_id = ? "
+    "  AND (cycle_anchor_on = ? "
+    "       OR (cycle_anchor_on < ? AND plan_date >= ? AND plan_date < ?))"
 )
 
 SQL_PANTRY_LATEST_UPDATED: Final = (

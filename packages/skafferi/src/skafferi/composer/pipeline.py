@@ -99,6 +99,7 @@ class ComposeInputs:
     stated_headroom_minor: int | None = None
     recent_household_added_minor: Sequence[int] = ()
     max_cart_amount_minor: int | None = None
+    max_line_quantity: int | None = None
     delivery_fee_minor: int = 0
     cheaper_meal_candidates: Sequence[CheaperMealCandidate] = ()
     dry_run: bool = True
@@ -1171,6 +1172,22 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
     for sid in sorted(merged):
         d = merged[sid]
         sku = skus.get(sid)
+        quantity_milli = d.quantity_milli
+        # One line over the limit would stop the whole cart: buy up to it and say so.
+        if inputs.max_line_quantity is not None and d.layer != "human":
+            max_milli = inputs.max_line_quantity * 1000
+            if quantity_milli > max_milli:
+                quantity_milli = max_milli
+                warnings.append(
+                    Reason(
+                        "composer.line_capped",
+                        {
+                            "item": sku.name if sku is not None else str(sid),
+                            "needed": -(-d.quantity_milli // 1000),
+                            "max_qty": inputs.max_line_quantity,
+                        },
+                    )
+                )
         offer = inputs.offers.get(sid)
         price_minor: int | None = None
         if offer is not None and offer.unit_price is not None:
@@ -1187,7 +1204,7 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
                 sku_id=sid,
                 store_ref=inputs.sku_store_refs.get(sid, str(sid)),
                 name_snapshot=sku.name if sku is not None else str(sid),
-                quantity_milli=d.quantity_milli,
+                quantity_milli=quantity_milli,
                 layer=d.layer,
                 source=d.source,
                 reason=d.reason,

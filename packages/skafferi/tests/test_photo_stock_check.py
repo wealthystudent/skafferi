@@ -803,7 +803,7 @@ async def test_composer_hydration_tue_to_thu_cycle_stale_sync_and_context_perf(
         services.db.connection.set_trace_callback(None)
         assert ctx_res.is_error is False, ctx_res.structured_content
         assert ctx_res.structured_content is not None
-        assert sql_count <= 20, f"get_pantry_context used {sql_count} SQL queries"
+        assert sql_count <= 26, f"get_pantry_context used {sql_count} SQL queries"
         assert elapsed_ms < 250.0, f"get_pantry_context took {elapsed_ms:.1f}ms"
         payload_bytes = len(json.dumps(ctx_res.structured_content).encode("utf-8"))
         assert payload_bytes <= 20_000

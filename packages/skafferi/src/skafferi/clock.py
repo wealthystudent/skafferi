@@ -14,6 +14,15 @@ class Clock(Protocol):
     def monotonic(self) -> float: ...
 
 
+def order_time(raw: str) -> datetime:
+    """When an order was placed, as late as the stored time allows.
+
+    Stores round down to the minute, which would put an order before the cart it paid for.
+    """
+    at = parse_utc(raw)
+    return at if at.second or at.microsecond else at + timedelta(seconds=59)
+
+
 def format_utc(dt: datetime) -> str:
     """Format an aware datetime as canonical UTC ISO-8601 ending in 'Z'."""
     if dt.tzinfo is None or dt.utcoffset() is None:

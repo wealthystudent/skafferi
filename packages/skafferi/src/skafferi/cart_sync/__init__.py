@@ -38,6 +38,7 @@ REASON_CODES: Final[frozenset[str]] = frozenset(
         "cart_sync.unpriced_line_fail_closed",
         "cart_sync.unknown_fee_fail_closed",
         "cart_sync.ceiling_exceeded",
+        "cart_sync.ceiling_exceeded_held",
         "cart_sync.line_qty_exceeded",
         "cart_sync.sku_sold_out",
         "cart_sync.allergen_blocked",

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Final, Literal, cast
 
@@ -37,7 +37,6 @@ from skafferi.store.sql import (
     SQL_DINNER_PAGES_GET,
     SQL_DINNER_PAGES_UPSERT,
     SQL_DINNER_PLAN_GET,
-    SQL_DINNER_PLAN_LATEST_CYCLE_IN_WINDOW,
     SQL_DINNER_PLAN_LATEST_UPDATED_FOR_CYCLE,
     SQL_DINNER_PLAN_LIST_CYCLE,
     SQL_DINNER_PLAN_LIST_RANGE,
@@ -101,6 +100,7 @@ from skafferi.store.sql import (
     SQL_PANTRY_USAGE_LIST_ALL,
     SQL_PANTRY_USAGE_UPSERT,
     SQL_POLL_STATE_LIST_FOR_HOUSEHOLD,
+    SQL_PRESENCE_SLOTS_AS_OF,
     SQL_PRESENCE_SLOTS_CLOSE_ACTIVE,
     SQL_PRESENCE_SLOTS_INSERT,
     SQL_PRESENCE_SLOTS_LIST_ACTIVE_RANGE,
@@ -115,6 +115,7 @@ from skafferi.store.sql import (
     SQL_QUESTIONS_INSERT,
     SQL_QUESTIONS_LIST_OPEN,
     SQL_QUESTIONS_MARK_ASKED,
+    SQL_RECIPES_DECREMENT_USED,
     SQL_RECIPES_GET,
     SQL_RECIPES_GET_BY_IDS,
     SQL_RECIPES_INCREMENT_USED,
@@ -168,6 +169,10 @@ class StoredCalendarEvent:
     confidence: float | None
     last_seen_at: datetime
     tombstoned_at: datetime | None
+    max_prep_minutes: int | None = None
+    dinner_needed: bool | None = None
+    missing_adults: int = 0
+    missing_children: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,8 +896,13 @@ def list_active_calendar_events(
             confidence=float(r[14]) if r[14] is not None else None,
             last_seen_at=parse_utc(str(r[16])),
             tombstoned_at=parse_utc(str(r[17])) if r[17] is not None else None,
+            max_prep_minutes=stated.get("max_prep_minutes"),
+            dinner_needed=stated.get("dinner_needed"),
+            missing_adults=int(stated.get("missing_adults", 0)),
+            missing_children=int(stated.get("missing_children", 0)),
         )
         for r in rows
+        for stated in (json.loads(str(r[15])) if r[15] is not None else {},)
     )
 
 
@@ -908,7 +918,18 @@ def classify_calendar_event(
     guests_children: int,
     confidence: float,
     now: datetime,
+    max_prep_minutes: int | None = None,
+    dinner_needed: bool | None = None,
+    missing_adults: int = 0,
+    missing_children: int = 0,
 ) -> bool:
+    stated = {
+        "max_prep_minutes": max_prep_minutes,
+        "dinner_needed": dinner_needed,
+        "missing_adults": missing_adults or None,
+        "missing_children": missing_children or None,
+    }
+    stated = {key: value for key, value in stated.items() if value is not None}
     with db.transaction() as conn:
         cur = conn.execute(
             SQL_CALENDAR_EVENT_CLASSIFY,
@@ -920,11 +941,25 @@ def classify_calendar_event(
                 max(0, guests_adults),
                 max(0, guests_children),
                 max(0.0, min(1.0, confidence)),
+                json.dumps(stated) if stated else None,
                 str(household_id),
                 uid,
             ),
         )
         return cur.rowcount > 0
+
+
+def list_presence_slots_as_of(
+    db: Database, *, household_id: HouseholdId, start_on: date, end_on: date, at: datetime
+) -> tuple[dict[str, object], ...]:
+    """Presence as it was known at an earlier moment."""
+    at_iso = format_utc(at)
+    cur = db.connection.execute(
+        SQL_PRESENCE_SLOTS_AS_OF,
+        (str(household_id), start_on.isoformat(), end_on.isoformat(), at_iso, at_iso),
+    )
+    names = [str(c[0]) for c in cur.description]
+    return tuple(dict(zip(names, row, strict=True)) for row in cur.fetchall())
 
 
 def upsert_presence_slot(
@@ -1916,31 +1951,18 @@ def get_latest_implicit_signal_by_anchor(
     }
 
 
-def get_latest_dinner_plan_cycle_in_window(
-    db: Database,
-    *,
-    household_id: HouseholdId,
-    start_on: date,
-    end_on: date,
-) -> date | None:
-    row = db.connection.execute(
-        SQL_DINNER_PLAN_LATEST_CYCLE_IN_WINDOW,
-        (str(household_id), start_on.isoformat(), end_on.isoformat()),
-    ).fetchone()
-    if row is None or row[0] is None:
-        return None
-    return date.fromisoformat(str(row[0]))
-
-
 def get_latest_dinner_plan_updated_at(
     db: Database,
     *,
     household_id: HouseholdId,
     cycle_anchor_on: date,
+    cycle_end_on: date | None = None,
 ) -> datetime | None:
+    anchor_iso = cycle_anchor_on.isoformat()
+    end_iso = (cycle_end_on or cycle_anchor_on).isoformat()
     row = db.connection.execute(
         SQL_DINNER_PLAN_LATEST_UPDATED_FOR_CYCLE,
-        (str(household_id), cycle_anchor_on.isoformat()),
+        (str(household_id), anchor_iso, anchor_iso, anchor_iso, end_iso),
     ).fetchone()
     if row is None or row[0] is None:
         return None
@@ -2222,7 +2244,24 @@ def _row_to_dinner_with_recipe(
 ) -> tuple[StoredDinnerPlanRow, StoredRecipe | None]:
     plan = _row_to_dinner_plan(r[:11])
     rec = _row_to_recipe(r[11:]) if r[11] is not None else None
-    return plan, rec
+    return plan, with_swaps(rec, plan.adjustments_json) if rec is not None else None
+
+
+def with_swaps(recipe: StoredRecipe, adjustments_json: str | None) -> StoredRecipe:
+    """The recipe as it is cooked that evening, with the household's own product choices."""
+    adjustments = json.loads(adjustments_json) if adjustments_json else None
+    swaps = adjustments.get("ingredient_swaps") if isinstance(adjustments, dict) else None
+    if not isinstance(swaps, dict) or not swaps:
+        return recipe
+    out: list[dict[str, object]] = []
+    used: set[str] = set()
+    for item in recipe.ingredients:
+        key = str(item.get("sku_id"))
+        swap = swaps.get(key)
+        used.add(key)
+        out.append({**item, **swap} if isinstance(swap, dict) else dict(item))
+    out.extend(dict(s) for k, s in swaps.items() if k not in used and isinstance(s, dict))
+    return replace(recipe, ingredients=tuple(out))
 
 
 def get_dinner_plan_with_recipe(
@@ -2269,7 +2308,7 @@ def rate_dinner_plan_row(
     with db.transaction() as conn:
         conn.execute(
             SQL_DINNER_PLAN_UPDATE_RATING,
-            (rating, now_iso, str(household_id), plan_date.isoformat()),
+            (rating, str(household_id), plan_date.isoformat()),
         )
         if row.recipe_id is not None:
             conn.execute(
@@ -2284,7 +2323,7 @@ def mark_dinner_cooked(
 ) -> bool:
     now_iso = format_utc(now)
     row = get_dinner_plan_row(db, household_id, plan_date)
-    if row is None:
+    if row is None or row.status not in ("proposed", "accepted"):
         return False
     with db.transaction() as conn:
         conn.execute(
@@ -2297,6 +2336,14 @@ def mark_dinner_cooked(
                 (plan_date.isoformat(), now_iso, str(household_id), row.recipe_id),
             )
     return True
+
+
+def unmark_recipe_used(
+    db: Database, *, household_id: HouseholdId, recipe_id: str, now: datetime
+) -> None:
+    """Take back one use of a recipe that was marked cooked by mistake."""
+    with db.transaction() as conn:
+        conn.execute(SQL_RECIPES_DECREMENT_USED, (format_utc(now), str(household_id), recipe_id))
 
 
 def upsert_dinner_page_row(

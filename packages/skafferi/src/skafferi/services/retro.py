@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, cast
 
-from skafferi.clock import format_utc, parse_utc
+from skafferi.clock import format_utc, order_time, parse_utc
 from skafferi.composer.models import ProposalLine
 from skafferi.consumption.classification import compute_otsu_threshold
 from skafferi.identity.allergens import AllergenVerdict
@@ -28,6 +28,7 @@ from skafferi.learning.models import (
 from skafferi.learning.posteriors import update_posteriors
 from skafferi.learning.reconcile import build_scorecard, extract_body_signals, reconcile_delivery
 from skafferi.learning.reestimate import compute_reestimations
+from skafferi.services.cycles import drop_top_ups, list_main_orders
 from skafferi.services.guards import ServiceError, ServiceGuards
 from skafferi.store.cart_repo import (
     bind_write_ledger_purchase,
@@ -83,6 +84,13 @@ _PROVENANCE_BY_NAME: dict[str, Provenance] = {
     "observed": Provenance.OBSERVED,
     "stated": Provenance.STATED,
 }
+
+
+def _list_top_up_ids(db: Database, *, household_id: HouseholdId, store_key: StoreKey) -> set[int]:
+    """Orders far smaller than the usual shop: they say nothing about its rhythm."""
+    orders = list_main_orders(db, household_id=household_id, store_key=store_key, since=date.min)
+    kept = {o.purchase_id for o in drop_top_ups(orders)}
+    return {o.purchase_id for o in orders} - kept
 
 
 class RetroService:
@@ -144,7 +152,7 @@ class RetroService:
             ordered_at_dt: datetime | None = None
             if purchase_row is not None and purchase_row[7] is not None:
                 try:
-                    ordered_at_dt = parse_utc(str(purchase_row[7]))
+                    ordered_at_dt = order_time(str(purchase_row[7]))
                 except ValueError:
                     ordered_at_dt = None
 
@@ -869,11 +877,14 @@ class RetroService:
             all_totals = [int(r[4]) for r in order_rows if int(r[4]) > 0 and not bool(int(r[5]))]
             otsu = compute_otsu_threshold(all_totals) if len(all_totals) >= 6 else None
 
+            top_ups = _list_top_up_ids(
+                self._db, household_id=self.household_id, store_key=self._store_key
+            )
             main_dates: list[date] = []
             delivery_hours: list[int] = []
             main_totals: list[int] = []
             for r in order_rows:
-                if bool(int(r[5])):
+                if bool(int(r[5])) or int(r[0]) in top_ups:
                     continue
                 if str(r[1]) == "main_order":
                     if r[2] is not None:

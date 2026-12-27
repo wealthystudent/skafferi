@@ -55,12 +55,14 @@ def _raw_needed_units(
     portions: float,
     *,
     historical_max_units: float | None = None,
+    is_own_recipe: bool = False,
 ) -> float:
     per_portion = portion_quantity_milli / 1000.0
     if per_portion <= 0.0:
         return 1.0
     needed = per_portion * max(0.5, portions)
-    if per_portion >= 1.0:
+    # Whole packs per portion are a store data quirk, unless the household wrote it itself.
+    if per_portion >= 1.0 and not is_own_recipe:
         cap = max(UNSEEN_CEILING, historical_max_units or 0.0)
         needed = min(needed, cap)
     return needed
@@ -138,7 +140,7 @@ def allocate_dinner_stock(
     calendar: PresenceCalendar,
     *,
     pantry: Mapping[str, PantryEntry] | None = None,
-    default_portions: float = 4.0,
+    default_portions: float | None = None,
     known_recent_item_ids: frozenset[ItemId] = frozenset(),
     known_recent_categories: frozenset[str] = frozenset(),
     historical_max_by_sku: Mapping[SkuId, float] | None = None,
@@ -207,10 +209,9 @@ def allocate_dinner_stock(
         portions = (
             entry.portions
             if entry.portions is not None
-            else (
-                calendar.present_portions(entry.plan_date)
-                if calendar.resolve(entry.plan_date).source != "default"
-                else default_portions
+            else calendar.dinner_portions(
+                entry.plan_date,
+                default_portions if default_portions is not None else recipe.default_portions,
             )
         )
         is_own = recipe.source == "own"
@@ -254,6 +255,7 @@ def allocate_dinner_stock(
                 ing.portion_quantity_milli,
                 portions,
                 historical_max_units=hist_max,
+                is_own_recipe=recipe.source == "own",
             )
             units = max(1, math.ceil(round(raw_needed - WHOLE_UNIT_SLACK, 6)))
             units_milli_needed = units * 1000

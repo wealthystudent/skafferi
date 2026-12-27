@@ -34,6 +34,11 @@ from skafferi.presence import PresenceCalendar
 from skafferi.presence.calendar import TimeWindow
 from skafferi.providers.context import ProviderHandle
 from skafferi.providers.models import ProviderPurchaseDetail
+from skafferi.services.cycles import (
+    is_window_skipped,
+    load_presence_calendar,
+    resolve_cycle_window,
+)
 from skafferi.services.guards import ServiceError, ServiceGuards
 from skafferi.services.ingestion import (
     EnrichmentBatchSummary,
@@ -61,6 +66,7 @@ from skafferi.store.cart_repo import (
 from skafferi.store.db import Database
 from skafferi.store.domain_repo import (
     ORDER_SCHEDULE_OVERRIDE_KEY,
+    StoredHouseholdRule,
     StoredScheduleOverride,
     answer_question_row,
     claim_inbox_thread,
@@ -129,6 +135,17 @@ _ALLOWED_BATCH_ITEM_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
+def _rule_view(rule: StoredHouseholdRule) -> dict[str, object]:
+    return {
+        "rule_id": rule.rule_id,
+        "kind": rule.kind,
+        "pattern": rule.pattern,
+        "match_on": rule.match_on,
+        "severity": rule.severity,
+        "eu14_code": rule.eu14_code.value if rule.eu14_code else None,
+    }
+
+
 class InventoryService:
     """Unified service for situation, rules, policies, pantry, safety, inbox, and enrichment."""
 
@@ -154,6 +171,16 @@ class InventoryService:
     @property
     def household_id(self) -> HouseholdId:
         return self._guards.household_id
+
+    def _presence_history(self, *, on: date, now: datetime) -> PresenceCalendar:
+        """Presence for the past year, so time away never counts as using things up."""
+        return load_presence_calendar(
+            self._db,
+            household_id=self.household_id,
+            start_on=on - timedelta(days=365),
+            end_on=on,
+            now=now,
+        )
 
     def get_situation(self) -> dict[str, object]:
         """Authoritative read-only household snapshot (Spec 04 §4.1, §5.1)."""
@@ -190,15 +217,29 @@ class InventoryService:
                 "error_code": row["error_code"],
             }
 
+        cycle = resolve_cycle_window(
+            self._db,
+            household_id=self.household_id,
+            store_key=self._store_key,
+            on=on,
+            override=schedule_override,
+        )
+        calendar = load_presence_calendar(
+            self._db,
+            household_id=self.household_id,
+            start_on=cycle.anchor_on,
+            end_on=cycle.end_on,
+            now=now,
+        )
+
         return {
             "household_id": str(self.household_id),
             "store_key": str(self._store_key),
             "today": on.isoformat(),
-            "cycle_anchor_on": (
-                schedule_override.target_delivery_on.isoformat()
-                if schedule_override is not None
-                else on.isoformat()
-            ),
+            "cycle_anchor_on": cycle.anchor_on.isoformat(),
+            "cycle_horizon_days": cycle.horizon_days,
+            "cycle_ordered": cycle.ordered,
+            "cycle_skipped": is_window_skipped(calendar, cycle, on=on),
             "schedule_override": (
                 schedule_override.to_dict(on=on) if schedule_override is not None else None
             ),
@@ -440,7 +481,7 @@ class InventoryService:
             existing_usage = get_pantry_usage(self._db, self.household_id, eff_concept)
             provenance = load_pantry_provenance(self._db, household_id=self.household_id)
             prev_res_obs = provenance.residual_observed_at.get(eff_concept)
-            cal = PresenceCalendar((), at=now)
+            cal = self._presence_history(on=on, now=now)
             allow_learn = origin == "manual" and resolved_status in ("have_enough", "empty")
             try:
                 updated_entry, next_usage = apply_stock_report(
@@ -1023,7 +1064,7 @@ class InventoryService:
                         details={"base_revision": expected_rev, "current_revision": current_rev},
                     )
 
-            cal = PresenceCalendar((), at=now)
+            cal = self._presence_history(on=on, now=now)
             provenance = load_pantry_provenance(self._db, household_id=self.household_id)
             applied: list[dict[str, object]] = []
             skipped_stale: list[dict[str, object]] = []
@@ -1410,6 +1451,19 @@ class InventoryService:
             # Re-checked strictly under the turn lock. Non-CLI principals may ONLY add new rules
             # or strictly tighten allow_may_contain (True -> False) on an active hard rule.
             existing = get_active_rule(self._db, self.household_id, rid)
+            if (
+                existing is not None
+                and not close
+                and existing.severity == severity == "hard"
+                and (existing.kind, existing.match_on, existing.member_id)
+                == (kind, match_on, member_id)
+                and existing.pattern.casefold() == cleaned_pattern.casefold()
+                and existing.eu14_code == eu14_code
+                and existing.allow_may_contain == allow_may_contain
+                and (existing.max_per_week, existing.weekday) == (max_per_week, weekday)
+            ):
+                # Said once more: nothing to change, and certainly nothing weakened.
+                return _rule_view(existing)
             if not allow_hard:
                 if allow_may_contain:
                     raise ServiceError(
@@ -1468,14 +1522,7 @@ class InventoryService:
                 now=now,
                 allow_hard_mutation=allow_hard,
             )
-            return {
-                "rule_id": stored.rule_id,
-                "kind": stored.kind,
-                "pattern": stored.pattern,
-                "match_on": stored.match_on,
-                "severity": stored.severity,
-                "eu14_code": stored.eu14_code.value if stored.eu14_code else None,
-            }
+            return _rule_view(stored)
 
         return await self._guards.run_mutating(
             actor=actor,

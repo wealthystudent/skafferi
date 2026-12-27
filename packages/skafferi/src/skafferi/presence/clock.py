@@ -21,6 +21,7 @@ DEFAULT_CHILD_PORTION: Final[float] = 0.6
 MIN_HOME_FACTOR: Final[float] = 0.25
 MAX_HOME_FACTOR: Final[float] = 3.0
 SPECIAL_EVENT_WINDOW_DAYS: Final[int] = 2
+_NEXT_DINNER_HOUR: Final[int] = 12
 
 
 def is_effective_at(
@@ -45,7 +46,8 @@ def baseline_portions(members: Sequence[MemberPresence], *, at: datetime) -> flo
     active = _active_members(members, at)
     non_guest = [m for m in active if m.role != "guest"]
     if not non_guest:
-        return 1.0
+        adults, kids = _default_counts(members, at=at)
+        return max(1.0, adults * DEFAULT_ADULT_PORTION + kids * DEFAULT_CHILD_PORTION)
     return max(1.0, sum(m.portion_factor for m in non_guest))
 
 
@@ -96,6 +98,16 @@ def _compute_home_factor(
         )
     if occasion == "covered":
         return 1.0, Reason("presence.covered_no_dinner")
+    usual_adults, usual_kids = _default_counts(members, at=at)
+    if (adults_home, kids_home) != (usual_adults, usual_kids):
+        adult_pf, child_pf = _avg_portion_factors(members, at=at)
+        present = adults_home * adult_pf + kids_home * child_pf
+        baseline = baseline_portions(members, at=at)
+        if present < baseline:
+            # Part of the household is away, so the rest uses less.
+            return _clamp(present / baseline, MIN_HOME_FACTOR, 1.0), Reason(
+                "presence.partly_home", {"headcount": adults_home + kids_home}
+            )
     return 1.0, None
 
 
@@ -186,6 +198,24 @@ class PresenceCalendar:
         return self._at
 
     @property
+    def members(self) -> tuple[MemberPresence, ...]:
+        return self._members
+
+    @property
+    def revision(self) -> tuple[tuple[str, bool, int, int, str], ...]:
+        """Comparable snapshot of every marked day."""
+        return tuple(
+            (
+                day.isoformat(),
+                (slot := self.resolve(day)).dinner_needed,
+                slot.adults_home,
+                slot.kids_home,
+                slot.occasion,
+            )
+            for day in sorted(self._slots_by_date)
+        )
+
+    @property
     def baseline_portions(self) -> float:
         return baseline_portions(self._members, at=self._at)
 
@@ -249,6 +279,21 @@ class PresenceCalendar:
         slot = self.resolve(day)
         adult_pf, child_pf = _avg_portion_factors(self._members, at=self._at)
         return slot.adults_home * adult_pf + slot.kids_home * child_pf
+
+    def dinner_portions(self, day: date, usual: float) -> float:
+        """Scale the household's usual dinner portions to who is home on `day`.
+
+        Extra guests never shrink a household that already cooks more than one portion each,
+        and a half-empty table scales the usual amount down proportionally.
+        """
+        slot = self.resolve(day)
+        if (slot.adults_home, slot.kids_home) == self._default_counts:
+            return usual
+        present = self.present_portions(day)
+        baseline = self.baseline_portions
+        if present >= baseline:
+            return max(usual, present)
+        return max(1.0, usual * present / baseline)
 
 
 def is_cycle_skipped(
@@ -320,6 +365,10 @@ def project_calendar_event_days(
         and local_end.date() > start_day
     ):
         end_day = local_end.date() - timedelta(days=1)
+    elif end_day > start_day and local_end.hour < _NEXT_DINNER_HOUR:
+        # A party that ends after midnight, or a trip that ends in the morning, leaves the
+        # last day free for dinner at home.
+        end_day = end_day - timedelta(days=1)
     span = (end_day - start_day).days + 1
     return tuple((start_day + timedelta(days=k), event.max_prep_minutes) for k in range(span))
 

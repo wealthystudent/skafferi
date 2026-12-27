@@ -2,6 +2,7 @@
 
 """Stateless consumption engine implementing causal M0 (default) and opt-in M3-cal."""
 
+import itertools
 import math
 import statistics
 from collections import defaultdict
@@ -698,7 +699,8 @@ def score_m0(
     window_date_set = set(window_dates)
     total_orders = len(window_dates)
     position_of = {d: i for i, d in enumerate(window_dates)}
-    span_weeks = max((window_dates[-1] - window_dates[0]).days / 7.0, 1.0)
+    # Home-days, so a vacation inside the window does not read as lower usage.
+    span_weeks = max(calendar.home_days_backward(window_dates[0], window_dates[-1]) / 7.0, 1.0)
 
     by_sku_day: dict[SkuId, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     for ce in main_events:
@@ -716,7 +718,7 @@ def score_m0(
         day_map = by_sku_day[sku_id]
         dates = sorted(day_map)
         quantities = [day_map[d] for d in dates]
-        gaps = [(dates[i] - dates[i - 1]).days for i in range(1, len(dates))]
+        gaps = [calendar.home_days_backward(a, b) for a, b in itertools.pairwise(dates)]
         median_gap = float(statistics.median(gaps)) if gaps else None
         cv = 0.0
         if len(gaps) > 1:
@@ -730,7 +732,7 @@ def score_m0(
         recency = statistics.mean((position_of[d] + 1) / total_orders for d in dates)
         order_rate = len(dates) / total_orders
 
-        elapsed = (on - dates[-1]).days
+        elapsed = calendar.home_days_backward(dates[-1], on)
         due = min(elapsed / median_gap, cfg.m0_max_due) if median_gap and median_gap > 0 else 1.0
         raw_score = order_rate * due * (0.55 + 0.45 * recency)
 
