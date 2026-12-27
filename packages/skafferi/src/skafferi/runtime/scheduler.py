@@ -1309,6 +1309,8 @@ async def run_job_once(
                     await services.meals.record_cooking_event(
                         plan_date=row.plan_date, actor="scheduler"
                     )
+        # Every planned dinner should already be polished; this only checks and repairs.
+        repaired = [] if dry_run else services.recipes.ensure_week_polished()
         tonight = _wanted_dinner(services, on, now=now)
         notified = False
         if tonight is not None and not dry_run:
@@ -1348,6 +1350,7 @@ async def run_job_once(
             "notified": notified,
             "thaw_notified": thaw_notified,
             "thaw_ingredient": thaw_ingredient,
+            "recipes_requeued": repaired,
         }
 
     # ask_daily

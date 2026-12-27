@@ -45,6 +45,7 @@ from skafferi.services.cycles import (
     usual_cycle_days,
 )
 from skafferi.services.guards import ServiceError, ServiceGuards
+from skafferi.services.recipes import RecipeService
 from skafferi.store.cart_repo import (
     SqliteCartSyncStore,
     evaluate_skus_hard_rules,
@@ -272,11 +273,22 @@ class MealsService:
         guards: ServiceGuards,
         store_key: StoreKey,
         provider: ProviderHandle | None = None,
+        recipes: RecipeService | None = None,
     ) -> None:
         self._db = db
         self._guards = guards
         self._store_key = store_key
         self._provider = provider
+        self._recipes = recipes
+
+    def _polish(self, recipe_ids: Sequence[str | None]) -> None:
+        """Every planned dinner gets polished in the background right away."""
+        if self._recipes is None:
+            return
+        self._recipes.ensure_polished([r for r in recipe_ids if r])
+
+    def _is_dinner(self, recipe_id: str) -> bool:
+        return self._recipes is None or self._recipes.is_dinner(recipe_id)
 
     @property
     def household_id(self) -> HouseholdId:
@@ -427,6 +439,35 @@ class MealsService:
             search_stored_recipes(self._db, self.household_id, query, limit=limit)
         )
         stored_ids = {str(r["recipe_id"]) for r in stored_results}
+        if self._recipes is not None:
+            # Ingredients, categories, aliases and English words, not only the title.
+            ranked, types = self._recipes.search(query, limit=limit)
+            room = max(0, limit - len(stored_results))
+            extra = [rid for rid in ranked if rid not in stored_ids][:room]
+            loaded = get_recipes_by_ids(self._db, self.household_id, extra) if extra else {}
+            for rid in extra:
+                rec = loaded.get(rid)
+                if rec is None:
+                    continue
+                stored_results.append(
+                    {
+                        "recipe_id": rec.recipe_id,
+                        "source": rec.source,
+                        "store_ref": rec.store_ref,
+                        "title": rec.title,
+                        "prep_minutes": rec.prep_minutes,
+                        "ingredients": list(rec.ingredients),
+                        "kinds": list(rec.kinds),
+                        "times_used": rec.times_used,
+                        "last_used_on": rec.last_used_on.isoformat()
+                        if rec.last_used_on is not None
+                        else None,
+                        "liked": rec.liked,
+                    }
+                )
+                stored_ids.add(rid)
+            for r in stored_results:
+                r["type"] = types.get(str(r["recipe_id"]), "dinner")
         results: list[dict[str, object]] = list(stored_results)
         seen_ids = set(stored_ids)
 
@@ -599,6 +640,12 @@ class MealsService:
                 rec = get_recipe(self._db, self.household_id, rid)
                 if rec is None:
                     raise ServiceError("meals.recipe_not_found", f"Recipe {rid!r} not found")
+                if not person_chose and not self._is_dinner(rid):
+                    raise ServiceError(
+                        "meals.not_a_dinner",
+                        f"{rec.title!r} is not a dinner recipe; the planner only picks dinners",
+                        details={"recipe_id": rid},
+                    )
                 if not person_chose and rec.liked == -1:
                     raise ServiceError(
                         "meals.recipe_disliked",
@@ -701,6 +748,7 @@ class MealsService:
                     now=now,
                 )
                 planned_dates.append(v_date.isoformat())
+            self._polish([v_rid for _d, v_rid, _p, v_st in validated if v_st != "skipped"])
 
             return {
                 "cycle_anchor_on": cycle_anchor_on.isoformat(),
@@ -1037,6 +1085,8 @@ class MealsService:
                     adjustments=adjustments or None,
                     now=now,
                 )
+                if resolved_status not in _NOT_COOKING:
+                    self._polish([resolved_rid])
                 if newly_cooked:
                     mark_dinner_cooked(
                         self._db, household_id=self.household_id, plan_date=plan_date, now=now
@@ -1212,6 +1262,7 @@ class MealsService:
                 tips=tips,
                 now=now,
             )
+            self._polish([stored.recipe_id])
             return {
                 "recipe_id": stored.recipe_id,
                 "title": stored.title,
@@ -1538,10 +1589,12 @@ class MealsService:
             blocked_sku_ids = {
                 sid for sid, (v, _) in verdicts_full.items() if v is not AllergenVerdict.ALLOW
             }
+            # Only dinners may ever be picked here: no pancakes, coffee or cinnamon rolls.
             safe_recipes = [
                 rec
                 for rec in recipes
                 if not any(ing.sku_id in blocked_sku_ids for ing in rec.ingredients)
+                and self._is_dinner(rec.recipe_id)
             ]
             sku_info_map: dict[SkuId, MealSkuInfo] = {}
             for sid in all_sku_ids:
@@ -1642,6 +1695,7 @@ class MealsService:
                     chosen_by="fallback",
                     now=now,
                 )
+            self._polish([e.recipe_id for e in added])
             return {
                 "cycle_anchor_on": cycle_anchor_on.isoformat(),
                 "planned_count": sum(

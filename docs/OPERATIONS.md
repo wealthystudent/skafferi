@@ -216,7 +216,16 @@ Only relevant if you ran the earlier private v1. Never run v1 and this version a
    ```
 6. v1 tokens are dropped by default. Mint new scoped tokens (section 2).
 
-## 7. Start and Verify
+## 7. Recipe Cards
+
+`show_recipe` finds a recipe, writes a self contained page to the cards folder and returns its path for `html_render`. Pages contain no remote requests, and recipe data enters only as escaped JSON.
+
+- Cards folder: `SKAFFERI_CARDS_DIR` (default `$SKAFFERI_HOME/cards`). When the server runs in a container, mount a host folder there and set `SKAFFERI_CARDS_HOST_DIR` to the host path (see `compose.example.yaml`). Pages older than three days are pruned.
+- Writer: `tools/recipe_writer.py` runs on the assistant host and takes jobs from the queue with `skafferi recipes next-job`. It writes with `claude -p` on the existing subscription and falls back to `opencode` (Neon), marking the card for a rewrite. Install `deploy/systemd/skafferi-recipe-writer.service` as a user unit.
+- Dinners are queued for polish when planned, swapped or chosen; the 16:00 and 20:00 jobs only requeue what is missing. `skafferi recipes status` shows the queue.
+- Import a finished card with `skafferi recipes import card.json --type breakfast --alias pancakes`. `skafferi recipes polish --all-written` queues old recipe text for the new format.
+
+## 8. Start and Verify
 
 ```bash
 skafferi preflight

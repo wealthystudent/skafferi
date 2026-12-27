@@ -1808,7 +1808,7 @@ Notes on initialization:
 
 ### 3.3 Canonical Table and Column Index
 
-Authoritative reference for Specs 03 and 04. Kept in lockstep with `001_initial.sql` by `tools/schema_index.py` and `test_schema_index.py` (`01 §1.7`). Total tables: **51** (3 instance/global infrastructure, 7 shared store/SKU catalogue, 41 household-scoped).
+Authoritative reference for Specs 03 and 04. Kept in lockstep with `001_initial.sql` plus later migrations by `tools/schema_index.py` and `test_schema_index.py` (`01 §1.7`). Total tables: **52** (3 instance/global infrastructure, 7 shared store/SKU catalogue, 42 household-scoped; `recipe_jobs` comes from `002_recipe_cards.sql`).
 
 | Table | Owner | Scope | Primary Key | Key Columns (complete column list) |
 |---|---|---|---|---|
@@ -1851,7 +1851,8 @@ Authoritative reference for Specs 03 and 04. Kept in lockstep with `001_initial.
 | `purchase_line_removal` | `identity` / `learning` | Household | `(purchase_id, sku_id, origin)` | `purchase_id`, `sku_id`, `removed_quantity_milli`, `removed_gross_minor`, `origin` |
 | `purchase_recipe` | `identity` / `meals` | Household | `(purchase_id, recipe_id)` | `purchase_id`, `household_id`, `recipe_id`, `title_at_purchase`, `provider_name` |
 | `questions` | `services` / `learning` | Household | `question_id` | `question_id`, `household_id`, `subject`, `question_reason_code`, `question_params_json`, `question_text`, `options_json`, `form_json`, `expected_value_minor`, `currency`, `status`, `answer`, `answered_by`, `answered_at`, `asked_via`, `asked_at`, `expires_at`, `created_at` |
-| `recipes` | `meals` | Household | `(household_id, recipe_id)` | `household_id`, `recipe_id`, `source`, `store_ref`, `title`, `url`, `provider_name`, `prep_minutes`, `ingredients_json`, `kinds_json`, `base_portions`, `default_portions`, `store_list_ref`, `lead`, `steps_json`, `tips_json`, `amounts_json`, `difficulty`, `image_url`, `household_version_json`, `times_used`, `last_used_on`, `liked`, `created_at`, `updated_at` |
+| `recipe_jobs` | `meals` | Household | `job_id` | `job_id`, `household_id`, `recipe_id`, `kind`, `instruction`, `status`, `attempts`, `not_before`, `last_error`, `created_at`, `updated_at` |
+| `recipes` | `meals` | Household | `(household_id, recipe_id)` | `household_id`, `recipe_id`, `source`, `store_ref`, `title`, `url`, `provider_name`, `prep_minutes`, `ingredients_json`, `kinds_json`, `base_portions`, `default_portions`, `store_list_ref`, `lead`, `steps_json`, `tips_json`, `amounts_json`, `difficulty`, `image_url`, `household_version_json`, `times_used`, `last_used_on`, `liked`, `created_at`, `updated_at`, `recipe_type`, `aliases_json` |
 | `reconciliations` | `learning` | Household | `reconciliation_id` | `reconciliation_id`, `household_id`, `cycle_id`, `cycle_anchor_on`, `proposal_id`, `write_id`, `purchase_id`, `exact_sku_recall`, `equivalent_fulfillment`, `precision_lines`, `unwanted_spend_minor`, `household_added_minor`, `unresolved_ingredients`, `currency`, `diff_json`, `created_at` |
 | `recurring_meals` | `meals` | Household | `version_id` | `version_id`, `household_id`, `meal_id`, `name`, `per_weekday_json`, `member_ids_json`, `source`, `effective_from`, `effective_until`, `updated_at` |
 | `retro_scorecards` | `learning` | Household | `(household_id, cycle_id)` | `household_id`, `cycle_id`, `cycle_anchor_on`, `precision_lines`, `precision_spend`, `fp_lines`, `fp_spend_minor`, `currency`, `exact_sku_recall`, `equivalent_fulfillment`, `unresolved_ingredients`, `questions_period`, `gap_share`, `computed_at` |
@@ -1862,7 +1863,7 @@ Authoritative reference for Specs 03 and 04. Kept in lockstep with `001_initial.
 | `store` | `identity` | Shared | `store_key` | `store_key`, `kind`, `display_name`, `currency`, `created_at` |
 | `substitutions` | `inventory` | Household | `substitution_id` | `substitution_id`, `household_id`, `from_sku_id`, `to_sku_id`, `reason`, `confidence`, `source`, `effective_from`, `effective_until`, `created_at` |
 | `transport_budgets` | `transport` | Instance | `budget_key` | `budget_key`, `minute_window`, `minute_count`, `hour_window`, `hour_count`, `day_window`, `day_count`, `updated_at` |
-| `written_recipes` | `meals` | Household | `(household_id, fingerprint)` | `household_id`, `fingerprint`, `recipe_id`, `portions`, `body_json`, `model`, `attempts`, `last_attempt_at`, `created_at` |
+| `written_recipes` | `meals` | Household | `(household_id, fingerprint)` | `household_id`, `fingerprint`, `recipe_id`, `portions`, `body_json`, `model`, `attempts`, `last_attempt_at`, `created_at`, `version`, `needs_rewrite`, `retired_at` |
 
 ### 3.4 Module Ownership & Zero-Leak Replay Contract
 
@@ -1874,7 +1875,7 @@ All 9 domain modules from `01 §2.1` map cleanly onto the schema:
 | `presence` | `calendar_events`, `presence_slots` | `presence_slots` filtered by `effective_from <= cutoff_at AND (effective_until IS NULL OR effective_until > cutoff_at)`. |
 | `consumption` | Stateless engine reading `purchase_event`, `purchase_line`, `presence_slots`, `sku`, `item_sku` | Zero stale `burn_rates` cache table (`F21`). Purchases strictly filtered by `occurred_on < cutoff_on AND status <> 'cancelled'`. |
 | `inventory` | `product_policy`, `substitutions`, `pantry`, `pantry_usage` | `product_policy` and `substitutions` filtered by `effective_from <= cutoff_at AND (effective_until IS NULL OR effective_until > cutoff_at)`. Pantry replayed forward from historical purchases only. |
-| `meals` | `recipes`, `dinner_plan`, `dinner_pages`, `recurring_meals`, `written_recipes` | `recurring_meals` effective-dated; `dinner_plan` and `purchase_recipe` filtered to `<= cutoff_on` (oracle-dinner vs staple-only replay split in Spec 03). |
+| `meals` | `recipes`, `dinner_plan`, `dinner_pages`, `recurring_meals`, `written_recipes`, `recipe_jobs` | `recurring_meals` effective-dated; `dinner_plan` and `purchase_recipe` filtered to `<= cutoff_on` (oracle-dinner vs staple-only replay split in Spec 03). |
 | `composer` | `cart_proposals`, `proposal_lines` | Consumes only point-in-time snapshots from `identity`, `presence`, `consumption`, `inventory`, `meals`, and `learning`. |
 | `cart_sync` | `cart_baseline`, `human_cart_edits`, `order_amendments` | `human_cart_edits` filtered strictly to `cycle_anchor_on < target_cycle` for learning. |
 | `learning` | `reconciliations`, `retro_scorecards`, `implicit_signals`, `learned_lessons`, `learning_posteriors` | Rebuilt or queried strictly `before target_cycle`; never leaks current cycle outcomes backward. |

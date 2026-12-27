@@ -328,6 +328,9 @@ class McpRuntime:
                 outcome = await asyncio.shield(task)
             else:
                 outcome = await _invoke_read()
+            if spec.finish is not None:
+                # Slow follow-up (e.g. waiting for the recipe writer) without the turn lock.
+                outcome = await spec.finish(self._services, ctx, outcome.data)
         except IdempotencyConflictError as exc:
             return self._error_result(
                 code="mcp.idempotency_conflict",

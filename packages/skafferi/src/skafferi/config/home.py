@@ -227,3 +227,14 @@ def read_decommission_file(home: Home) -> DecommissionMarker | None:
         instance_id=instance_id,
         moved_to_hint=moved_to_hint,
     )
+
+
+def resolve_cards_dirs(home: Home, *, env: Mapping[str, str] | None = None) -> tuple[Path, Path]:
+    """Where recipe pages are written, and the same folder as the assistant's host sees it.
+
+    SKAFFERI_CARDS_DIR defaults to $SKAFFERI_HOME/cards; SKAFFERI_CARDS_HOST_DIR defaults to it.
+    """
+    environ = os.environ if env is None else env
+    out = Path(environ.get("SKAFFERI_CARDS_DIR", "").strip() or (home.root / "cards"))
+    host = Path(environ.get("SKAFFERI_CARDS_HOST_DIR", "").strip() or out)
+    return out, host

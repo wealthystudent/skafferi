@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Contract test: 001_initial.sql matches Spec 02 §3.3 with exactly 51 STRICT tables."""
+"""Contract test: 001_initial.sql matches Spec 02 §3.3 with exactly 52 STRICT tables."""
 
 import sys
 from pathlib import Path
@@ -17,7 +17,7 @@ from tools.schema_index import (  # noqa: E402
 )
 
 
-def test_schema_index_matches_spec_with_51_strict_tables() -> None:
+def test_schema_index_matches_spec_with_52_strict_tables() -> None:
     ddl_path = _REPO_ROOT / DEFAULT_DDL
     spec_path = _REPO_ROOT / DEFAULT_SPEC
 
@@ -26,4 +26,4 @@ def test_schema_index_matches_spec_with_51_strict_tables() -> None:
 
     schema, non_strict = load_ddl_schema(ddl_path)
     assert non_strict == []
-    assert len(schema) == 51
+    assert len(schema) == 52

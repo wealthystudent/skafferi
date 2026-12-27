@@ -18,6 +18,7 @@ from skafferi.services.inventory import InventoryService
 from skafferi.services.meals import MealsService
 from skafferi.services.notify_gate import NotifyGate
 from skafferi.services.presence import PresenceService
+from skafferi.services.recipes import RecipeService
 from skafferi.services.retro import RetroService
 from skafferi.store.db import Database
 
@@ -41,6 +42,7 @@ class ServiceContainer:
     presence: PresenceService
     inventory: InventoryService
     meals: MealsService
+    recipes: RecipeService
     cart: CartService
     retro: RetroService
 
@@ -98,11 +100,13 @@ def build_services(
         enricher=enricher,
         enricher_enabled=config.enrichers.kassal.enabled,
     )
+    recipes = RecipeService(db=db, guards=guards, store_key=config.provider.store)
     meals = MealsService(
         db=db,
         guards=guards,
         store_key=config.provider.store,
         provider=provider,
+        recipes=recipes,
     )
     cart = CartService(
         db=db,
@@ -135,6 +139,7 @@ def build_services(
         presence=presence,
         inventory=inventory,
         meals=meals,
+        recipes=recipes,
         cart=cart,
         retro=retro,
     )

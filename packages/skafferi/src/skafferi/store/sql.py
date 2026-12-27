@@ -1677,13 +1677,132 @@ ON CONFLICT (household_id, fingerprint) DO UPDATE SET
     attempts        = written_recipes.attempts + 1,
     last_attempt_at = excluded.last_attempt_at"""
 
+# Portions never hide polished text: cards are scaled at render time.
 SQL_WRITTEN_RECIPES_LATEST_FOR_RECIPE: Final = (
     "SELECT body_json, portions "
     "FROM written_recipes "
-    "WHERE household_id = ? AND recipe_id = ? "
-    "  AND (? IS NULL OR portions = ?) "
-    "ORDER BY COALESCE(last_attempt_at, created_at) DESC, created_at DESC, fingerprint DESC "
+    "WHERE household_id = ? AND recipe_id = ? AND retired_at IS NULL "
+    "  AND body_json IS NOT NULL "
+    "ORDER BY COALESCE(version, 0) DESC, COALESCE(last_attempt_at, created_at) DESC, "
+    "         created_at DESC, fingerprint DESC "
     "LIMIT 1"
+)
+
+# ---------------------------------------------------------------------------
+# Recipe cards: type, aliases, card versions and the polish queue
+# ---------------------------------------------------------------------------
+
+SQL_RECIPE_META_GET: Final = (
+    "SELECT recipe_type, aliases_json FROM recipes WHERE household_id = ? AND recipe_id = ?"
+)
+
+SQL_RECIPE_META_SET: Final = (
+    "UPDATE recipes SET recipe_type = ?, aliases_json = ?, updated_at = ? "
+    "WHERE household_id = ? AND recipe_id = ?"
+)
+
+SQL_RECIPE_CATALOG: Final = (
+    "SELECT recipe_id, title, recipe_type, aliases_json, kinds_json, ingredients_json, "
+    "       times_used, last_used_on "
+    "FROM recipes WHERE household_id = ? "
+    "ORDER BY times_used DESC, recipe_id ASC LIMIT ?"
+)
+
+SQL_RECIPE_WRITTEN_IDS: Final = (
+    "SELECT DISTINCT recipe_id FROM written_recipes WHERE household_id = ? ORDER BY recipe_id"
+)
+
+SQL_RECIPE_CARD_LATEST: Final = (
+    "SELECT body_json, version, needs_rewrite, model, created_at "
+    "FROM written_recipes "
+    "WHERE household_id = ? AND recipe_id = ? AND version IS NOT NULL AND retired_at IS NULL "
+    "ORDER BY version DESC LIMIT 1"
+)
+
+SQL_RECIPE_CARD_MAX_VERSION: Final = (
+    "SELECT COALESCE(MAX(version), 0) FROM written_recipes WHERE household_id = ? AND recipe_id = ?"
+)
+
+SQL_RECIPE_CARD_INSERT: Final = """\
+INSERT INTO written_recipes (
+    household_id, fingerprint, recipe_id, portions, body_json, model,
+    attempts, last_attempt_at, created_at, version, needs_rewrite
+) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)"""
+
+SQL_RECIPE_CARD_RETIRE: Final = (
+    "UPDATE written_recipes SET retired_at = ? "
+    "WHERE household_id = ? AND recipe_id = ? AND version = ? AND retired_at IS NULL"
+)
+
+SQL_RECIPE_JOB_QUEUED_GET: Final = (
+    "SELECT job_id, kind, instruction, not_before FROM recipe_jobs "
+    "WHERE household_id = ? AND recipe_id = ? AND status = 'queued'"
+)
+
+SQL_RECIPE_JOB_INSERT: Final = """\
+INSERT INTO recipe_jobs (
+    household_id, recipe_id, kind, instruction, status, attempts, not_before,
+    created_at, updated_at
+) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?)"""
+
+SQL_RECIPE_JOB_REPLACE: Final = (
+    "UPDATE recipe_jobs SET kind = ?, instruction = ?, not_before = ?, updated_at = ? "
+    "WHERE job_id = ? AND status = 'queued'"
+)
+
+SQL_RECIPE_JOB_NEXT: Final = (
+    "SELECT j.job_id FROM recipe_jobs j "
+    "WHERE j.status = 'queued' AND j.not_before <= ? "
+    "  AND NOT EXISTS (SELECT 1 FROM recipe_jobs r WHERE r.household_id = j.household_id "
+    "                  AND r.recipe_id = j.recipe_id AND r.status = 'running') "
+    "ORDER BY CASE j.kind WHEN 'new' THEN 0 WHEN 'edit' THEN 1 WHEN 'polish' THEN 2 ELSE 3 END, "
+    "         j.not_before ASC, j.job_id ASC "
+    "LIMIT 1"
+)
+
+SQL_RECIPE_JOB_CLAIM: Final = (
+    "UPDATE recipe_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? "
+    "WHERE job_id = ? AND status = 'queued'"
+)
+
+SQL_RECIPE_JOB_GET: Final = (
+    "SELECT job_id, household_id, recipe_id, kind, instruction, status, attempts, not_before, "
+    "       last_error, created_at, updated_at "
+    "FROM recipe_jobs WHERE job_id = ?"
+)
+
+SQL_RECIPE_JOB_LATEST_FOR_RECIPE: Final = (
+    "SELECT job_id, household_id, recipe_id, kind, instruction, status, attempts, not_before, "
+    "       last_error, created_at, updated_at "
+    "FROM recipe_jobs WHERE household_id = ? AND recipe_id = ? "
+    "ORDER BY job_id DESC LIMIT 1"
+)
+
+SQL_RECIPE_JOB_SET_STATUS: Final = (
+    "UPDATE recipe_jobs SET status = ?, last_error = ?, not_before = ?, updated_at = ? "
+    "WHERE job_id = ? AND status = 'running'"
+)
+
+SQL_RECIPE_JOB_RETIRE_STALE: Final = (
+    "UPDATE recipe_jobs SET status = 'failed', last_error = 'stale run; retired', "
+    "       updated_at = ? "
+    "WHERE status = 'running' AND updated_at < ? "
+    "  AND (attempts >= ? "
+    "       OR EXISTS (SELECT 1 FROM recipe_jobs q "
+    "                  WHERE q.household_id = recipe_jobs.household_id "
+    "                    AND q.recipe_id = recipe_jobs.recipe_id AND q.status = 'queued'))"
+)
+
+SQL_RECIPE_JOB_REQUEUE_STALE: Final = (
+    "UPDATE recipe_jobs SET status = 'queued', updated_at = ? "
+    "WHERE status = 'running' AND updated_at < ? "
+    "  AND NOT EXISTS (SELECT 1 FROM recipe_jobs q WHERE q.household_id = recipe_jobs.household_id "
+    "                  AND q.recipe_id = recipe_jobs.recipe_id AND q.status = 'queued')"
+)
+
+SQL_RECIPE_JOB_COUNT_OPEN: Final = (
+    "SELECT status, COUNT(*) FROM recipe_jobs WHERE household_id = ? "
+    "AND status IN ('queued', 'running', 'failed') GROUP BY status"
 )
 
 # ---------------------------------------------------------------------------

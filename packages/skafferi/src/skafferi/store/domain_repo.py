@@ -2440,10 +2440,11 @@ def get_latest_written_recipe(
     *,
     portions: float | None = None,
 ) -> dict[str, object] | None:
-    """Return latest written_recipes JSON body for a recipe (matching portions when set)."""
+    """Return the latest written body for a recipe. Portions never hide it (scaled on read)."""
+    del portions
     row = db.connection.execute(
         SQL_WRITTEN_RECIPES_LATEST_FOR_RECIPE,
-        (str(household_id), recipe_id, portions, portions),
+        (str(household_id), recipe_id),
     ).fetchone()
     if row is None or row[0] is None:
         return None

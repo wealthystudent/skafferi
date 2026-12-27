@@ -1047,7 +1047,7 @@ async def test_phase6_serve_http_scheduler_healthcheck_tombstone_and_drain(
                 assert r_list_def.status_code == 200
                 def_tools = [t["name"] for t in r_list_def.json()["result"]["tools"]]
                 assert def_tools == [t.name for t in tools_for_scope("mcp_default")]
-                assert len(def_tools) == 16
+                assert len(def_tools) == 20
 
                 r_fact = await client.post(
                     "/mcp",

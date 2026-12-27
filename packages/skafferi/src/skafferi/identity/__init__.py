@@ -24,6 +24,7 @@ from skafferi.identity.allergens import (
     fold_text,
     resolve_effective_allergen_status,
     scan_lexicon_allergens,
+    text_hits_rule,
 )
 from skafferi.identity.cart_contract import (
     AppliedCartDelta,
@@ -210,6 +211,7 @@ __all__ = [
     "parse_quantity",
     "resolve_effective_allergen_status",
     "scan_lexicon_allergens",
+    "text_hits_rule",
     "validate_household_id",
     "validate_store_key",
 ]

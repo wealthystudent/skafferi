@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare 001_initial.sql table/column definitions against Spec 02 §3.3."""
+"""Compare the migrated schema (001_initial.sql and later) against Spec 02 §3.3."""
 
 import argparse
 import re
@@ -18,10 +18,14 @@ _COL_RE = re.compile(r"`([a-z0-9_]+)`")
 
 
 def load_ddl_schema(ddl_path: Path) -> tuple[dict[str, list[str]], list[str]]:
-    sql = ddl_path.read_text(encoding="utf-8")
+    """Apply the initial DDL and every later migration next to it, in order."""
+    later = sorted(
+        p for p in ddl_path.parent.glob("[0-9][0-9][0-9]_*.sql") if p.name > ddl_path.name
+    )
     conn = sqlite3.connect(":memory:")
     try:
-        conn.executescript(sql)
+        for path in (ddl_path, *later):
+            conn.executescript(path.read_text(encoding="utf-8"))
         rows = conn.execute(
             "SELECT name, sql FROM sqlite_master "
             "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "

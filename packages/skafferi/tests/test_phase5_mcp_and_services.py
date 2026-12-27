@@ -64,10 +64,12 @@ def test_mcp_tool_scopes_are_canonical_v2_and_alphabetically_sorted() -> None:
 
     default_names = [t.name for t in tools_for_scope("mcp_default")]
     assert default_names == sorted(default_names)
-    assert len(default_names) == 16
+    assert len(default_names) == 20
     assert default_names == [
+        "add_missing_to_cart",
         "answer_question",
         "build_cart",
+        "change_recipe",
         "edit_dinner",
         "explain_cart",
         "get_card",
@@ -80,13 +82,15 @@ def test_mcp_tool_scopes_are_canonical_v2_and_alphabetically_sorted() -> None:
         "search_products",
         "search_recipes",
         "set_cart_item",
+        "show_recipe",
         "sync_cart",
         "update_pantry",
+        "write_recipe",
     ]
 
     plan_names = [t.name for t in tools_for_scope("mcp_plan")]
     assert plan_names == sorted(plan_names)
-    assert len(plan_names) == 17
+    assert len(plan_names) == 19
 
     retro_names = [t.name for t in tools_for_scope("mcp_retro")]
     assert retro_names == sorted(retro_names)
