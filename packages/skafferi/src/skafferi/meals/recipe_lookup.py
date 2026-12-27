@@ -643,7 +643,8 @@ def rank_recipes(
             continue
         boost = 0.0
         if in_week:
-            boost += 3
+            # A dish planned this week wins a tie with an equally good match elsewhere.
+            boost += 4
         if rec.last_used_on is not None and (today - rec.last_used_on).days <= 45:
             boost += 1
         boost += min(rec.times_used, 5) * 0.2
