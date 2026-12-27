@@ -97,6 +97,7 @@ _CATALOG = (
         ingredients=("kyllinglår", "gulrot", "pastinakk", "kålrot"),
     ),
     LookupRecipe("r-kaffe", "Kaffe på kanne", recipe_type="drink", aliases=("kaffe",)),
+    LookupRecipe("r-pann-middag", "Pannekaker med syltetøy", ingredients=("hvetemel", "melk")),
     LookupRecipe("r-suppe1", "Tomatsuppe", ingredients=("tomat",)),
     LookupRecipe("r-suppe2", "Linsesuppe", ingredients=("linser",)),
 )
@@ -131,6 +132,7 @@ def test_lookup_days_in_both_languages(query: str, kind: str, expected: date) ->
         ("American pancakes", "r-pann"),
         ("root vegetables", "r-rot"),
         ("rotgrønnsaker", "r-rot"),
+        ("pannekaker med syltetøy", "r-pann-middag"),
         ("salmon", "r-laks"),
         ("laks", "r-laks"),
         ("coffee", "r-kaffe"),

@@ -424,6 +424,11 @@ def _stem(word: str) -> str:
     return word
 
 
+def _stems(text: str) -> str:
+    """'pannekakene' and 'pannekaker' compare equal."""
+    return " ".join(_stem(w) for w in text.split())
+
+
 def _has_phrase(text: str, phrases: Sequence[str]) -> bool:
     return any(re.search(rf"(?<![a-z]){re.escape(p)}(?![a-z])", text) for p in phrases)
 
@@ -596,7 +601,16 @@ def rank_recipes(
         core = " ".join(w for w in q.split() if w not in _STOP)
         score = 0.0
         hit = 0
-        if core and any(core == a or core.rstrip("s") == a.rstrip("s") for a in aliases):
+        core_stem = _stems(core)
+        # An alias wins outright when it says the same thing or covers every word asked for:
+        # "pannekakene", "the pancakes I make", "American pancakes" all name "pannekaker".
+        if core and any(
+            core == a
+            or core.rstrip("s") == a.rstrip("s")
+            or core_stem == _stems(a)
+            or all(any(_contains(a, alt) for alt in term) for term in terms)
+            for a in aliases
+        ):
             score += 20
             hit = len(terms)
         else:
