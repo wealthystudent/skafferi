@@ -5,7 +5,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from skafferi.identity.allergens import (
     AllergenRuleSpec,
@@ -27,6 +27,8 @@ from skafferi.meals.models import (
 )
 from skafferi.presence import PresenceCalendar, is_effective_at
 
+_REPEAT_AFTER_DAYS: Final[int] = 7
+
 
 def compute_dinners_needed(
     delivery_on: date,
@@ -36,8 +38,12 @@ def compute_dinners_needed(
     *,
     dinners_per_week: int,
     in_cart_recipe_count: int = 0,
+    open_from: date | None = None,
 ) -> tuple[int, tuple[date, ...]]:
-    """Compute N_needed and open dinner-needed dates over [delivery_on, next_on)."""
+    """Compute N_needed and open dinner-needed dates over [delivery_on, next_on).
+
+    Days before `open_from` count with the dinners they had, but cannot be planned any more.
+    """
     horizon_days = max(0, (next_on - delivery_on).days)
     if horizon_days == 0:
         return 0, ()
@@ -58,7 +64,7 @@ def compute_dinners_needed(
             if existing.status in ("proposed", "accepted", "cooked") and existing.recipe_id:
                 already_planned += 1
                 continue
-        if slot.dinner_needed:
+        if slot.dinner_needed and (open_from is None or day >= open_from):
             open_dates.append(day)
 
     target = min(
@@ -176,6 +182,17 @@ def _score_candidate(
     return liked_bonus + freq_bonus + stale_bonus - recent_penalty + dept_bonus
 
 
+def _match_recurring(wanted: str, candidates: Sequence[RecipeRecord]) -> RecipeRecord | None:
+    """Find a recurring meal by recipe id, or by title as households write it ("Tacos")."""
+    exact = next((r for r in candidates if r.recipe_id == wanted), None)
+    title = fold_text(wanted).strip()
+    if exact is not None or not title:
+        return exact
+    return next((r for r in candidates if fold_text(r.title).strip() == title), None) or next(
+        (r for r in candidates if title in fold_text(r.title)), None
+    )
+
+
 def plan_fallback(
     delivery_on: date,
     next_on: date,
@@ -189,8 +206,12 @@ def plan_fallback(
     at: datetime,
     dinners_per_week: int = 5,
     in_cart_recipe_count: int = 0,
+    weeks_from: date | None = None,
 ) -> tuple[tuple[DinnerPlanEntry, ...], tuple[ThawReminder, ...]]:
-    """Deterministically plan fallback dinners over [delivery_on, next_on) (Spec 03 §5.4)."""
+    """Deterministically plan fallback dinners over [delivery_on, next_on) (Spec 03 §5.4).
+
+    Every week counted from `weeks_from` gets its own share of dinners.
+    """
     horizon_days = max(1, (next_on - delivery_on).days)
     hard_specs = _hard_rule_specs(rules)
     excluded_titles = frozenset(
@@ -204,14 +225,23 @@ def plan_fallback(
         e.recipe_id for e in existing_plan if e.recipe_id is not None and e.rating == "never"
     )
 
-    needed, open_dates = compute_dinners_needed(
-        delivery_on,
-        next_on,
-        calendar,
-        existing_plan,
-        dinners_per_week=dinners_per_week,
-        in_cart_recipe_count=in_cart_recipe_count,
-    )
+    # How many dinners each week still needs, and the evenings that are open for them.
+    weeks: list[tuple[int, tuple[date, ...]]] = []
+    week_start = min(weeks_from or delivery_on, delivery_on)
+    while week_start < next_on:
+        week_end = min(week_start + timedelta(days=7), next_on)
+        weeks.append(
+            compute_dinners_needed(
+                week_start,
+                week_end,
+                calendar,
+                existing_plan,
+                dinners_per_week=dinners_per_week,
+                in_cart_recipe_count=0 if weeks else in_cart_recipe_count,
+                open_from=delivery_on,
+            )
+        )
+        week_start = week_end
     recipe_map = {r.recipe_id: r for r in recipes}
     existing_by_date = {e.plan_date: e for e in existing_plan}
 
@@ -241,19 +271,24 @@ def plan_fallback(
     for rm in active_recurring:
         for wd, rid in rm.per_weekday.items():
             recurring_by_weekday.setdefault(wd, []).append(rid)
+            pinned_weekdays.add(wd)
 
     kind_counts: dict[str, int] = {}
-    used_recipe_ids: set[str] = set()
+    used_on: dict[str, list[date]] = {}
     already_depts: set[str] = set()
     for e in existing_plan:
         if e.recipe_id is not None and e.status in ("proposed", "accepted", "cooked"):
-            used_recipe_ids.add(e.recipe_id)
+            used_on.setdefault(e.recipe_id, []).append(e.plan_date)
             rec = recipe_map.get(e.recipe_id)
             if rec is not None:
                 already_depts.add(_recipe_dept(rec, skus))
                 for k in rec.kinds:
                     kf = fold_text(k)
                     kind_counts[kf] = kind_counts.get(kf, 0) + 1
+
+    def _is_free(recipe_id: str, day: date) -> bool:
+        # Long horizons may repeat a dinner, but never within the same week.
+        return all(abs((day - d).days) >= _REPEAT_AFTER_DAYS for d in used_on.get(recipe_id, ()))
 
     def _within_kind_limits(rec: RecipeRecord) -> bool:
         for k in rec.kinds:
@@ -285,14 +320,13 @@ def plan_fallback(
         if _is_recipe_safe(r, skus, hard_specs, excluded_titles, blocked_recipe_ids)
     ]
 
+    remaining = [needed for needed, _dates in weeks]
     result: list[DinnerPlanEntry] = [
         e for e in existing_plan if delivery_on <= e.plan_date < next_on
     ]
-    remaining_needed = needed
-
-    for day in open_dates:
-        if remaining_needed <= 0:
-            break
+    for week, day in ((w, d) for w, (_needed, dates) in enumerate(weeks) for d in dates):
+        if remaining[week] <= 0:
+            continue
         if day in existing_by_date and existing_by_date[day].chosen_by == "household":
             continue
         slot = calendar.resolve(day)
@@ -301,7 +335,7 @@ def plan_fallback(
         day_candidates = [
             r
             for r in safe_pool
-            if r.recipe_id not in used_recipe_ids
+            if _is_free(r.recipe_id, day)
             and _within_kind_limits(r)
             and (max_prep is None or r.prep_minutes is None or r.prep_minutes <= max_prep)
         ]
@@ -309,8 +343,8 @@ def plan_fallback(
             continue
 
         chosen: RecipeRecord | None = None
-        for rec_id in recurring_by_weekday.get(day.weekday(), ()):
-            match = next((r for r in day_candidates if r.recipe_id == rec_id), None)
+        for wanted in recurring_by_weekday.get(day.weekday(), ()):
+            match = _match_recurring(wanted, day_candidates)
             if match is not None:
                 chosen = match
                 break
@@ -338,7 +372,7 @@ def plan_fallback(
                 ),
             )
 
-        used_recipe_ids.add(chosen.recipe_id)
+        used_on.setdefault(chosen.recipe_id, []).append(day)
         already_depts.add(_recipe_dept(chosen, skus))
         _record_kinds(chosen)
         result.append(
@@ -351,7 +385,7 @@ def plan_fallback(
                 reason=Reason("meals.fallback_selected"),
             )
         )
-        remaining_needed -= 1
+        remaining[week] -= 1
 
     return arrange_freshness(
         result,
@@ -359,4 +393,9 @@ def plan_fallback(
         skus,
         cycle_anchor_on=delivery_on,
         pinned_weekdays=frozenset(pinned_weekdays),
+        max_prep_by_date={
+            e.plan_date: limit
+            for e in result
+            if (limit := calendar.resolve(e.plan_date).max_prep_minutes) is not None
+        },
     )

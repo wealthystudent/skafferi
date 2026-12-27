@@ -7,7 +7,7 @@ import hashlib
 import json
 import statistics
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
@@ -62,7 +62,14 @@ from skafferi.meals.models import (
     RecipeRecord,
 )
 from skafferi.presence import PresenceCalendar
-from skafferi.presence.models import Occasion, PresenceSlotRecord
+from skafferi.services.cycles import (
+    CycleWindow,
+    is_dinner_wanted,
+    is_window_skipped,
+    list_cycle_dinners,
+    load_presence_calendar,
+    resolve_cycle_window,
+)
 from skafferi.store.cart_repo import (
     StoredSku,
     evaluate_skus_hard_rules,
@@ -78,13 +85,10 @@ from skafferi.store.domain_repo import (
     StoredScheduleOverride,
     compute_pantry_revision,
     get_active_schedule_override,
-    get_latest_dinner_plan_cycle_in_window,
     get_latest_dinner_plan_updated_at,
     list_active_policy_models,
-    list_active_presence_slots,
     list_active_rules,
     list_active_substitution_models,
-    list_dinner_plan_with_recipes_cycle,
     list_implicit_signals_by_kinds,
     list_latest_implicit_signals_for_kind,
     list_learning_posteriors,
@@ -96,6 +100,7 @@ from skafferi.store.sql import (
     SQL_PURCHASE_EVENT_LIST_ACTIVE_OPEN,
     SQL_PURCHASE_EVENTS_FOR_CONSUMPTION,
     SQL_PURCHASE_LINES_FOR_PURCHASES,
+    SQL_PURCHASE_LINES_OPEN_ORDERS,
     SQL_PURCHASE_REMOVALS_FOR_PURCHASES,
 )
 
@@ -105,7 +110,6 @@ SIGNAL_PHOTO_SESSION = "pantry_photo_session"
 SIGNAL_STOCK_CHECK_COMPLETED = "pantry_stock_check_completed"
 SIGNAL_USE_SOON = "pantry_use_soon"
 SIGNAL_PANTRY_PROVENANCE = "pantry_provenance"
-SIGNAL_PROPOSAL_INPUTS = "proposal_inputs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +125,12 @@ class ActiveCycleInfo:
     dinner_plan_updated_at: datetime | None
     schedule_override: StoredScheduleOverride | None
     input_fingerprint: str
+    ordered: bool = False
+    planned: bool = False
+
+    @property
+    def window(self) -> CycleWindow:
+        return CycleWindow(self.anchor_on, self.horizon_days, self.ordered, self.planned)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +171,8 @@ class HydratedProposalContext:
     refusal_signals: Mapping[SkuId, RefusalSignal]
     refusals_applied_in_consumption: bool
     median_main_lines: float
+    cycle_skipped: bool = False
+    away_dinners: tuple[date, ...] = ()
 
 
 def compute_cycle_input_fingerprint(
@@ -170,6 +182,7 @@ def compute_cycle_input_fingerprint(
     pantry_revision: str,
     dinner_plan_updated_at: datetime | None,
     schedule_override: StoredScheduleOverride | None,
+    inputs_revision: str = "",
 ) -> str:
     """Deterministic fingerprint binding a proposal to pantry, dinner plan, and schedule state."""
     hold_part = (
@@ -185,21 +198,18 @@ def compute_cycle_input_fingerprint(
     )
     dinner_part = format_utc(dinner_plan_updated_at) if dinner_plan_updated_at is not None else ""
     raw = f"{anchor_on.isoformat()}|{horizon_days}|{pantry_revision}|{dinner_part}|{override_part}"
+    if inputs_revision:
+        raw = f"{raw}|{inputs_revision}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def pick_slot_cutoff_from_cached(
-    raw_slots: Sequence[object],
-    *,
-    now: datetime,
-    target_delivery_on: date | None,
-) -> datetime | None:
-    """Select cutoff from cached slots: selected matching target date, else cheapest valid."""
-    target_iso = target_delivery_on.isoformat() if target_delivery_on is not None else None
+def _open_cached_slots(
+    raw_slots: Sequence[object], *, now: datetime
+) -> list[tuple[dict[str, object], datetime]]:
+    """Cached slots whose cutoff has not passed; malformed entries are ignored."""
+    out: list[tuple[dict[str, object], datetime]] = []
     for s in raw_slots:
-        if not isinstance(s, dict) or not s.get("is_selected"):
-            continue
-        if target_iso is not None and s.get("delivery_date") != target_iso:
+        if not isinstance(s, dict):
             continue
         raw_cut = s.get("cutoff_at")
         if not isinstance(raw_cut, str) or not raw_cut:
@@ -209,31 +219,31 @@ def pick_slot_cutoff_from_cached(
         except ValueError:
             continue
         if parsed > now:
-            return parsed
+            out.append((s, parsed))
+    return out
 
-    candidates: list[tuple[dict[str, object], datetime]] = []
-    for s in raw_slots:
-        if not isinstance(s, dict):
-            continue
-        if s.get("is_full") or s.get("is_unavailable"):
-            continue
-        if target_iso is not None and s.get("delivery_date") != target_iso:
-            continue
-        raw_cut = s.get("cutoff_at")
-        if not isinstance(raw_cut, str) or not raw_cut:
-            continue
-        try:
-            parsed = parse_utc(raw_cut)
-        except ValueError:
-            continue
-        if parsed <= now:
-            continue
-        candidates.append((s, parsed))
 
+def pick_slot_cutoff_from_cached(
+    raw_slots: Sequence[object],
+    *,
+    now: datetime,
+    target_delivery_on: date | None,
+) -> datetime | None:
+    """Select cutoff from cached slots: selected matching target date, else cheapest valid."""
+    slots = _open_cached_slots(raw_slots, now=now)
+    if target_delivery_on is not None:
+        target_iso = target_delivery_on.isoformat()
+        slots = [pair for pair in slots if pair[0].get("delivery_date") == target_iso]
+    selected = [cut for s, cut in slots if s.get("is_selected")]
+    if selected:
+        return selected[0]
+    candidates = [
+        (s, cut) for s, cut in slots if not s.get("is_full") and not s.get("is_unavailable")
+    ]
     if not candidates:
         return None
-    cheapest = [pair for pair in candidates if pair[0].get("is_cheapest")]
-    return cheapest[0][1] if cheapest else candidates[0][1]
+    cheapest = [cut for s, cut in candidates if s.get("is_cheapest")]
+    return cheapest[0] if cheapest else candidates[0][1]
 
 
 def resolve_active_cycle(
@@ -248,18 +258,10 @@ def resolve_active_cycle(
     """Resolve one authoritative cycle anchor, horizon, cutoff, and input fingerprint."""
     del tz
     override = get_active_schedule_override(db, household_id, on=on)
-    if override is not None:
-        anchor = override.target_delivery_on
-        horizon_days = override.horizon_days if override.horizon_days is not None else 7
-    else:
-        recent_cycle = get_latest_dinner_plan_cycle_in_window(
-            db,
-            household_id=household_id,
-            start_on=on - timedelta(days=6),
-            end_on=on + timedelta(days=7),
-        )
-        anchor = recent_cycle if recent_cycle is not None else on
-        horizon_days = 7
+    window = resolve_cycle_window(
+        db, household_id=household_id, store_key=store_key, on=on, override=override
+    )
+    anchor = window.anchor_on
 
     # SQL_PURCHASE_EVENT_LIST_ACTIVE_OPEN columns:
     # 0:purchase_id, 1:external_ref, 2:kind, 3:status, 4:ordered_at, 5:occurred_on,
@@ -306,10 +308,10 @@ def resolve_active_cycle(
                         except ValueError:
                             cutoff_at = None
 
-    eff_horizon = max(1, min(horizon_days, 21))
+    eff_horizon = window.horizon_days
     pantry_rev = compute_pantry_revision(db, household_id)
     dinner_updated = get_latest_dinner_plan_updated_at(
-        db, household_id=household_id, cycle_anchor_on=anchor
+        db, household_id=household_id, cycle_anchor_on=anchor, cycle_end_on=window.end_on
     )
     fp = compute_cycle_input_fingerprint(
         anchor_on=anchor,
@@ -328,6 +330,8 @@ def resolve_active_cycle(
         dinner_plan_updated_at=dinner_updated,
         schedule_override=override,
         input_fingerprint=fp,
+        ordered=window.ordered,
+        planned=window.planned,
     )
 
 
@@ -506,42 +510,6 @@ def _load_purchase_history_bulk(
     rem_rows = db.connection.execute(SQL_PURCHASE_REMOVALS_FOR_PURCHASES, (pids_json,)).fetchall()
     removals: dict[tuple[int, int], int] = {(int(rr[0]), int(rr[1])): int(rr[2]) for rr in rem_rows}
     return ev_rows, lines_by_pid, removals
-
-
-def _build_presence_calendar(
-    db: Database,
-    *,
-    household_id: HouseholdId,
-    start_on: date,
-    end_on: date,
-    now: datetime,
-) -> PresenceCalendar:
-    slot_rows = list_active_presence_slots(
-        db,
-        household_id=household_id,
-        start_on=start_on,
-        end_on=end_on,
-    )
-    return PresenceCalendar(
-        tuple(
-            PresenceSlotRecord(
-                slot_date=date.fromisoformat(str(sr["slot_date"])),
-                dinner_needed=bool(sr["dinner_needed"]),
-                adults_home=int(str(sr["adults_home"])),
-                kids_home=int(str(sr["kids_home"])),
-                occasion=cast(Occasion, str(sr["occasion"])),
-                source=cast(Literal["calendar", "stated"], str(sr["source"])),
-                effective_from=now,
-                effective_until=None,
-                max_prep_minutes=(
-                    int(str(sr["max_prep_minutes"])) if sr["max_prep_minutes"] is not None else None
-                ),
-                confidence=float(str(sr["confidence"])),
-            )
-            for sr in slot_rows
-        ),
-        at=now,
-    )
 
 
 def _to_household_rules(db: Database, household_id: HouseholdId) -> tuple[HouseholdRule, ...]:
@@ -770,7 +738,9 @@ def build_pantry_context(
     )
 
     # Upcoming remaining dinner ingredients for the active cycle (including fresh perishables).
-    planned_rows = list_dinner_plan_with_recipes_cycle(db, household_id, cycle.anchor_on)
+    planned_rows = list_cycle_dinners(
+        db, household_id=household_id, store_key=store_key, cycle=cycle.window, now=now
+    )
     window_start = max(cycle.anchor_on, on)
     horizon_end = cycle.anchor_on + timedelta(days=cycle.horizon_days)
     active_planned: list[tuple[StoredDinnerPlanRow, StoredRecipe]] = [
@@ -992,6 +962,29 @@ def build_pantry_context(
     return payload
 
 
+def _still_covered(
+    est: StapleEstimate,
+    last_bought_on: date | None,
+    calendar: PresenceCalendar,
+    *,
+    delivery_on: date,
+    horizon_home_days: float,
+    stocked_since: date | None,
+) -> bool:
+    """True when the last purchase outlasts this cart, as with a small order between two big ones.
+
+    M0 scores purchase frequency only, so without this an early order repeats the whole basket.
+    What the cycle's own order brought (from `stocked_since`) was sized for the whole cycle.
+    """
+    if last_bought_on is None:
+        return False
+    elapsed = calendar.home_days_forward(min(last_bought_on, delivery_on), delivery_on)
+    if stocked_since is not None and last_bought_on >= stocked_since:
+        return elapsed < est.median_gap_days
+    # A day short is no reason to buy a whole extra round.
+    return elapsed + horizon_home_days <= est.median_gap_days + 1.0
+
+
 def hydrate_proposal_inputs(
     db: Database,
     *,
@@ -1004,19 +997,32 @@ def hydrate_proposal_inputs(
     now: datetime,
     consumption_model: Literal["m0", "m3_cal"],
     planned: Sequence[tuple[StoredDinnerPlanRow, StoredRecipe | None]],
+    recipe_portions: float | None = None,
+    extra_sku_ids: Sequence[SkuId] = (),
+    stocked_since: date | None = None,
+    declined_staples: Set[SkuId] = frozenset(),
 ) -> HydratedProposalContext:
     """Lean point-in-time service hydration for CartService.build_proposal (M0 and M3-cal)."""
     del currency
     next_on = anchor + timedelta(days=max(1, horizon_days))
     history_start = on - timedelta(days=365)
 
-    calendar = _build_presence_calendar(
+    calendar = load_presence_calendar(
         db,
         household_id=household_id,
         start_on=history_start,
         end_on=next_on,
         now=now,
     )
+    cycle_skipped = is_window_skipped(calendar, CycleWindow(anchor, max(1, horizon_days)), on=on)
+    away_dinners = tuple(
+        entry.plan_date
+        for entry, _rec in planned
+        if entry.recipe_id is not None
+        and entry.status not in ("skipped", "dropped")
+        and not is_dinner_wanted(entry, calendar)
+    )
+    planned = [pair for pair in planned if is_dinner_wanted(pair[0], calendar)]
     rules = _to_household_rules(db, household_id)
     hard_allergen_active = any(r.severity is RuleSeverity.HARD for r in rules)
     policies = list_active_policy_models(db, household_id)
@@ -1059,10 +1065,10 @@ def hydrate_proposal_inputs(
         db,
         household_id=household_id,
         start_on=history_start,
-        end_on_exclusive=on,
+        end_on_exclusive=on + timedelta(days=1),
     )
 
-    needed_sids: set[SkuId] = set()
+    needed_sids: set[SkuId] = set(extra_sku_ids)
     for entry, rec in planned:
         if entry.recipe_id is None or entry.status in ("skipped", "dropped") or rec is None:
             continue
@@ -1172,6 +1178,7 @@ def hydrate_proposal_inputs(
     c_events: list[ConsumptionEvent] = []
     main_line_counts: list[int] = []
     latest_settled_by_concept: dict[str, date] = {}
+    last_bought_by_sku: dict[SkuId, date] = {}
     for ev in ev_rows:
         pid = int(str(ev[0]))
         ev_store = StoreKey(str(ev[1]))
@@ -1190,12 +1197,15 @@ def hydrate_proposal_inputs(
                 continue
             sid = SkuId(sid_int)
             c_lines.append(ConsumptionLine(sku_id=sid, quantity_milli=net_qty))
+            if sid not in last_bought_by_sku or ev_on > last_bought_by_sku[sid]:
+                last_bought_by_sku[sid] = ev_on
             st = skus_batch.get(sid)
             if st is not None:
                 prev_d = latest_settled_by_concept.get(st.concept_key)
                 if prev_d is None or ev_on > prev_d:
                     latest_settled_by_concept[st.concept_key] = ev_on
-        if not c_lines:
+        # The estimators look strictly before today; what arrived today only rules out re-buying.
+        if not c_lines or ev_on >= on:
             continue
         if ev_store == store_key and ev_kind is PurchaseKind.MAIN_ORDER and not ev_special:
             main_line_counts.append(len(c_lines))
@@ -1213,10 +1223,19 @@ def hydrate_proposal_inputs(
             )
         )
 
+    # What is on its way counts from the day it arrives.
+    for raw_sku, raw_day in db.connection.execute(
+        SQL_PURCHASE_LINES_OPEN_ORDERS, (str(household_id), on.isoformat())
+    ).fetchall():
+        arrives = date.fromisoformat(str(raw_day))
+        sid = SkuId(int(raw_sku))
+        if arrives <= max(anchor, on) and arrives > last_bought_by_sku.get(sid, date.min):
+            last_bought_by_sku[sid] = arrives
+
     c_params = ConsumptionParams(model=consumption_model)
     refusals_in_consumption = consumption_model == "m3_cal" and bool(refusal_signals)
     staple_estimates: tuple[StapleEstimate, ...] = ()
-    if c_events:
+    if c_events and not cycle_skipped:
         horizon_home = max(1.0, calendar.home_days_forward(anchor, next_on))
         raw_staples = estimate_staples(
             c_events,
@@ -1275,9 +1294,27 @@ def hydrate_proposal_inputs(
                     )
                 else:
                     adjusted.append(est)
-            staple_estimates = tuple(adjusted)
-        else:
-            staple_estimates = raw_staples
+            raw_staples = tuple(adjusted)
+        staple_estimates = tuple(
+            est
+            for est in raw_staples
+            if est.sku_id not in declined_staples
+            and (
+                (
+                    consumption_model == "m3_cal"
+                    and last_bought_by_sku.get(est.sku_id, date.min) < on
+                )
+                or not _still_covered(
+                    est,
+                    last_bought_by_sku.get(est.sku_id),
+                    calendar,
+                    delivery_on=max(anchor, on),
+                    # Mid-cycle, only the days that are left have to be covered.
+                    horizon_home_days=calendar.home_days_forward(max(anchor, on), next_on),
+                    stocked_since=stocked_since,
+                )
+            )
+        )
 
     median_lines = float(statistics.median(main_line_counts)) if main_line_counts else 30.0
 
@@ -1287,17 +1324,19 @@ def hydrate_proposal_inputs(
     for entry, rec in planned:
         if entry.recipe_id is None or entry.status in ("skipped", "dropped") or rec is None:
             continue
+        # What is still to buy, or was swapped, is that evening's, not the recipe's other ones'.
+        record_key = f"{rec.recipe_id}@{entry.plan_date}"
         plan_entries.append(
             DinnerPlanEntry(
                 plan_date=entry.plan_date,
                 cycle_anchor_on=entry.cycle_anchor_on,
-                recipe_id=entry.recipe_id,
+                recipe_id=record_key,
                 status=cast(DinnerStatus, entry.status),
                 chosen_by=cast(DinnerChosenBy, entry.chosen_by),
                 portions=entry.portions,
             )
         )
-        if rec.recipe_id not in recipe_records:
+        if record_key not in recipe_records:
             ings: list[RecipeIngredient] = []
             for raw_ing in rec.ingredients:
                 raw_sid = raw_ing.get("sku_id")
@@ -1316,7 +1355,7 @@ def hydrate_proposal_inputs(
                         measure_per_portion_milli=mp,
                     )
                 )
-            recipe_records[rec.recipe_id] = RecipeRecord(
+            recipe_records[record_key] = RecipeRecord(
                 recipe_id=rec.recipe_id,
                 title=rec.title,
                 source=rec.source,
@@ -1331,6 +1370,7 @@ def hydrate_proposal_inputs(
         meal_skus,
         calendar,
         pantry=pantry_map,
+        default_portions=recipe_portions,
         hard_allergen_active=hard_allergen_active,
         allowed_sku_ids=allowed_sku_ids,
         photo_confirmed_concepts=provenance.photo_concepts,
@@ -1353,4 +1393,6 @@ def hydrate_proposal_inputs(
         refusal_signals=refusal_signals,
         refusals_applied_in_consumption=refusals_in_consumption,
         median_main_lines=median_lines,
+        cycle_skipped=cycle_skipped,
+        away_dinners=away_dinners,
     )

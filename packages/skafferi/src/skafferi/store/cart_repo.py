@@ -3,13 +3,13 @@
 """SQLite CartSyncStorePort, cart proposals, write ledger, amendments, and SKU catalogue repo."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from skafferi.cart_sync.ports import WriteLedgerEntry
-from skafferi.clock import format_utc, parse_utc
+from skafferi.clock import format_utc, order_time, parse_utc
 from skafferi.composer.models import CartProposal, ProposalLayer, ProposalLine
 from skafferi.identity.allergens import (
     AllergenLevel,
@@ -46,24 +46,35 @@ from skafferi.store.ops import lookup_mcp_idempotency, store_mcp_idempotency
 from skafferi.store.sql import (
     SQL_CART_BASELINE_DELETE_CYCLE,
     SQL_CART_BASELINE_DELETE_KEY,
+    SQL_CART_BASELINE_LATEST_OTHER_CYCLE,
     SQL_CART_BASELINE_LIST,
+    SQL_CART_BASELINE_TOUCH_CYCLE,
     SQL_CART_BASELINE_UPSERT,
     SQL_CART_PROPOSAL_GET,
     SQL_CART_PROPOSAL_INSERT,
     SQL_CART_PROPOSAL_LATEST_FOR_CYCLE,
+    SQL_CART_PROPOSAL_LATEST_ID,
     SQL_CART_PROPOSAL_MARK_APPLIED,
     SQL_CART_WRITE_LEDGER_BIND_PURCHASE,
+    SQL_CART_WRITE_LEDGER_COUNT_CYCLE,
     SQL_CART_WRITE_LEDGER_FINALIZE,
     SQL_CART_WRITE_LEDGER_FIND_EXACT_UNBOUND,
     SQL_CART_WRITE_LEDGER_FIND_UNBOUND_IN_WINDOW,
     SQL_CART_WRITE_LEDGER_GET,
+    SQL_CART_WRITE_LEDGER_HAS_COMPOSED,
     SQL_CART_WRITE_LEDGER_INSERT,
+    SQL_CART_WRITE_LEDGER_INTERRUPTED,
     SQL_CART_WRITE_LEDGER_LATEST_APPLIED,
+    SQL_CART_WRITE_LEDGER_LATEST_COMPOSED_STATUS,
+    SQL_CART_WRITE_LEDGER_LATEST_OTHER_CYCLE,
     SQL_HOUSEHOLD_RULES_LIST_ACTIVE,
     SQL_HOUSEHOLD_SKU_ALLERGEN_LIST_FOR_SKUS,
     SQL_HOUSEHOLD_TRUSTED_SKU_LIST_FOR_SKUS,
     SQL_HOUSEHOLD_TRUSTED_SKU_REVOKE,
     SQL_HUMAN_CART_EDITS_ACK_CYCLE,
+    SQL_HUMAN_CART_EDITS_COPY_CYCLE,
+    SQL_HUMAN_CART_EDITS_DELETE_CYCLE,
+    SQL_HUMAN_CART_EDITS_DELETE_SKU,
     SQL_HUMAN_CART_EDITS_LIST,
     SQL_HUMAN_CART_EDITS_UPSERT,
     SQL_OFFER_OBSERVATION_LATEST_FOR_SKUS,
@@ -73,7 +84,8 @@ from skafferi.store.sql import (
     SQL_POLL_STATE_UPSERT,
     SQL_PROPOSAL_LINE_INSERT,
     SQL_PROPOSAL_LINE_LIST,
-    SQL_PURCHASE_EVENT_PLACED_AFTER,
+    SQL_PURCHASE_EVENT_ORDERS_AFTER,
+    SQL_PURCHASE_LINES_FOR_PURCHASES,
     SQL_SKU_ALLERGEN_LIST_FOR_SKUS,
     SQL_SKU_GET_BY_ID,
     SQL_SKU_GET_BY_IDS,
@@ -434,6 +446,22 @@ def _deserialize_apply_result(raw_json: str) -> ApplyCartResult:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CartOrder:
+    purchase_id: int
+    status: str
+    delivery_on: date | None
+    # Holds only a few of the cart's lines: the cart was thinned out first, or is still there.
+    is_small: bool = False
+
+
+def _holds_most_of(cart: set[int], bought: set[int]) -> bool:
+    if not bought:
+        return True
+    shared = len(cart & bought)
+    return 2 * shared >= len(cart) or (len(bought) >= 3 and 2 * shared >= len(bought))
+
+
 def _ownership_to_json(ownership: Mapping[tuple[SkuId, str], int]) -> str:
     return json.dumps(
         {f"{int(sku_id)}:{group_ref}": int(qty) for (sku_id, group_ref), qty in ownership.items()},
@@ -733,12 +761,9 @@ class SqliteCartSyncStore:
         ).fetchall()
         if not rows:
             return {}
-        latest_written = max(str(r[6]) for r in rows)
-        placed_row = self._db.connection.execute(
-            SQL_PURCHASE_EVENT_PLACED_AFTER,
-            (str(household_id), str(store_key), latest_written),
-        ).fetchone()
-        if placed_row is not None and int(placed_row[0]) > 0:
+        if any(
+            o.status != "cancelled" for o in self._list_cart_orders(household_id, store_key, rows)
+        ):
             return {}
         return {(SkuId(int(r[0])), str(r[1])): int(r[2]) for r in rows if int(r[2]) > 0}
 
@@ -756,6 +781,292 @@ class SqliteCartSyncStore:
             )
             for r in rows
         }
+
+    def read_desk_edits(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str
+    ) -> dict[SkuId, int]:
+        """Absolute amounts the household asked for in conversation this cycle."""
+        rows = self._db.connection.execute(
+            SQL_HUMAN_CART_EDITS_LIST, (str(household_id), str(store_key), cycle_id)
+        ).fetchall()
+        return {
+            SkuId(int(r[0])): int(r[4]) for r in rows if str(r[6]) == "desk" and r[4] is not None
+        }
+
+    def clear_human_edit(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str, sku_id: SkuId
+    ) -> None:
+        with self._db.transaction() as conn:
+            conn.execute(
+                SQL_HUMAN_CART_EDITS_DELETE_SKU,
+                (str(household_id), str(store_key), cycle_id, int(sku_id)),
+            )
+
+    def record_desk_edit(
+        self,
+        household_id: HouseholdId,
+        store_key: StoreKey,
+        cycle_id: str,
+        sku_id: SkuId,
+        quantity_milli: int,
+        at: datetime,
+    ) -> None:
+        sku = get_sku_by_id(self._db, sku_id)
+        self.clear_human_edit(household_id, store_key, cycle_id, sku_id)
+        with self._db.transaction() as conn:
+            conn.execute(
+                SQL_HUMAN_CART_EDITS_UPSERT,
+                (
+                    str(household_id),
+                    str(store_key),
+                    cycle_id,
+                    None,
+                    int(sku_id),
+                    sku.name if sku is not None else None,
+                    "removed" if quantity_milli == 0 else "added",
+                    None,
+                    quantity_milli,
+                    "desk",
+                    format_utc(at),
+                ),
+            )
+
+    def retire_ordered_cart(
+        self,
+        household_id: HouseholdId,
+        store_key: StoreKey,
+        cycle_id: str,
+        *,
+        on: date,
+        weekly_ids: Set[int],
+    ) -> bool:
+        """Forget a cart that was ordered and delivered, so the same cycle can shop again.
+
+        A few things that were ordered on their own (not in `weekly_ids`) need not arrive first.
+        """
+        scope = (str(household_id), str(store_key), cycle_id)
+        rows = self._db.connection.execute(SQL_CART_BASELINE_LIST, scope).fetchall()
+        if not rows:
+            return False
+        orders = [
+            o
+            for o in self._list_cart_orders(household_id, store_key, rows)
+            if o.status != "cancelled"
+        ]
+        if not orders or any(
+            o.status in ("placed", "amendable")
+            and (o.delivery_on is None or o.delivery_on > on)
+            and o.purchase_id in weekly_ids
+            for o in orders
+        ):
+            return False
+        with self._db.transaction() as conn:
+            conn.execute(SQL_CART_BASELINE_DELETE_CYCLE, scope)
+            conn.execute(SQL_HUMAN_CART_EDITS_DELETE_CYCLE, scope)
+        return True
+
+    def is_composed(self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str) -> bool:
+        """Has a whole cart been written for this cycle, rather than single items?"""
+        row = self._db.connection.execute(
+            SQL_CART_WRITE_LEDGER_HAS_COMPOSED, (str(household_id), str(store_key), cycle_id)
+        ).fetchone()
+        return row is not None
+
+    def is_incomplete(self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str) -> bool:
+        """Did the last attempt to fill this cycle's cart stop halfway?"""
+        row = self._db.connection.execute(
+            SQL_CART_WRITE_LEDGER_LATEST_COMPOSED_STATUS,
+            (str(household_id), str(store_key), cycle_id),
+        ).fetchone()
+        return row is not None and str(row[0]) in (
+            "partial_failure",
+            "aborted",
+            "intent",
+            "in_flight",
+        )
+
+    def has_cancelled_order(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str
+    ) -> bool:
+        """Was this cycle's cart ordered and the order then cancelled, with no other order since?"""
+        scope = (str(household_id), str(store_key))
+        rows = self._db.connection.execute(SQL_CART_BASELINE_LIST, (*scope, cycle_id)).fetchall()
+        if not rows:
+            return False
+        orders = self._list_cart_orders(household_id, store_key, rows)
+        return bool(orders) and all(o.status == "cancelled" for o in orders)
+
+    def is_ordered(self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str) -> bool:
+        """Has the household paid for the cart written for this cycle?"""
+        rows = self._db.connection.execute(
+            SQL_CART_BASELINE_LIST, (str(household_id), str(store_key), cycle_id)
+        ).fetchall()
+        return bool(rows) and any(
+            o.status != "cancelled" for o in self._list_cart_orders(household_id, store_key, rows)
+        )
+
+    def _list_cart_orders(
+        self, household_id: HouseholdId, store_key: StoreKey, baseline_rows: Sequence[Sequence[Any]]
+    ) -> list[_CartOrder]:
+        """Orders placed after a cart was written that took that cart with them.
+
+        Something small ordered on the side leaves the cart alone. An order whose lines have not
+        been read yet gets the benefit of the doubt.
+        """
+        written_at = format_utc(
+            min(parse_utc(str(r[6])) for r in baseline_rows).replace(second=0, microsecond=0)
+        )
+        orders = self._db.connection.execute(
+            SQL_PURCHASE_EVENT_ORDERS_AFTER, (str(household_id), str(store_key), written_at)
+        ).fetchall()
+        if not orders:
+            return []
+        bought: dict[int, set[int]] = {int(o[0]): set() for o in orders}
+        for line in self._db.connection.execute(
+            SQL_PURCHASE_LINES_FOR_PURCHASES, (json.dumps(sorted(bought)),)
+        ).fetchall():
+            bought[int(line[0])].add(int(line[1]))
+        cart_orders: list[_CartOrder] = []
+        for purchase_id, status, day, ordered_at in orders:
+            lines = bought[int(purchase_id)]
+            # What was asked for after paying belongs to the next cart.
+            cart = {
+                int(r[0])
+                for r in baseline_rows
+                if int(r[2]) > 0 and parse_utc(str(r[6])) <= order_time(str(ordered_at))
+            }
+            if _holds_most_of(cart, lines):
+                cart_orders.append(
+                    _CartOrder(
+                        int(purchase_id),
+                        str(status),
+                        date.fromisoformat(str(day)) if day is not None else None,
+                        is_small=bool(lines) and 2 * len(cart & lines) < len(cart),
+                    )
+                )
+        return cart_orders
+
+    def has_side_order(self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str) -> bool:
+        """Do only orders that hold a few of the cart's lines say that the cart was ordered?"""
+        rows = self._db.connection.execute(
+            SQL_CART_BASELINE_LIST, (str(household_id), str(store_key), cycle_id)
+        ).fetchall()
+        orders = self._list_cart_orders(household_id, store_key, rows) if rows else []
+        return bool(orders) and all(o.is_small for o in orders)
+
+    def confirm_standing_cart(
+        self,
+        household_id: HouseholdId,
+        store_key: StoreKey,
+        cycle_id: str,
+        present: Set[tuple[SkuId, str]],
+        at: datetime,
+    ) -> bool:
+        """Orders until now did not take this cart, if most of it is still in the store."""
+        scope = (str(household_id), str(store_key), cycle_id)
+        rows = self._db.connection.execute(SQL_CART_BASELINE_LIST, scope).fetchall()
+        owned = {(SkuId(int(r[0])), str(r[1])) for r in rows if int(r[2]) > 0}
+        if 2 * len(owned & present) < len(owned):
+            return False
+        with self._db.transaction() as conn:
+            conn.execute(SQL_CART_BASELINE_TOUCH_CYCLE, (format_utc(at), *scope))
+        return True
+
+    def adopt_interrupted_write(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str, live: LiveCartState
+    ) -> bool:
+        """Own what an interrupted write did put in the cart, or it passes for a household edit."""
+        scope = (str(household_id), str(store_key), cycle_id)
+        row = self._db.connection.execute(SQL_CART_WRITE_LEDGER_INTERRUPTED, scope).fetchone()
+        if row is None:
+            return False
+        before = _ownership_from_json(str(row[1]))
+        target = _ownership_from_json(str(row[2]))
+        in_cart = {(ln.sku_id, ln.group_ref): ln.quantity_milli for ln in live.lines}
+        landed = {
+            key: target.get(key, 0)
+            for key in before.keys() | target.keys()
+            if before.get(key, 0) != target.get(key, 0)
+            and in_cart.get(key, 0) == target.get(key, 0)
+        }
+        written_at = parse_utc(str(row[3]))
+        if landed:
+            self.set_baseline(
+                household_id, store_key, cycle_id, landed, None, written_at, amend_only=True
+            )
+        status = "partial_failure" if landed else "rolled_back"
+        self.finalize_write_ledger(str(row[0]), status, (), written_at)
+        return bool(landed)
+
+    def has_interrupted_write(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str
+    ) -> bool:
+        row = self._db.connection.execute(
+            SQL_CART_WRITE_LEDGER_INTERRUPTED, (str(household_id), str(store_key), cycle_id)
+        ).fetchone()
+        return row is not None
+
+    def drop_baseline(self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str) -> None:
+        """Forget what the agent wrote for a cycle, keeping what the household changed."""
+        with self._db.transaction() as conn:
+            conn.execute(
+                SQL_CART_BASELINE_DELETE_CYCLE, (str(household_id), str(store_key), cycle_id)
+            )
+
+    def previous_unordered_cycle(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str
+    ) -> str | None:
+        """The cycle that wrote the standing, unordered cart, when that is not `cycle_id`."""
+        scope = (str(household_id), str(store_key), cycle_id)
+        if self._db.connection.execute(SQL_CART_BASELINE_LIST, scope).fetchone() is not None:
+            return None
+        row = self._db.connection.execute(SQL_CART_BASELINE_LATEST_OTHER_CYCLE, scope).fetchone()
+        if row is None:
+            return None
+        previous = str(row[0])
+        return previous if self.read_standing_baseline(household_id, store_key, previous) else None
+
+    def move_baseline(
+        self, household_id: HouseholdId, store_key: StoreKey, from_cycle: str, to_cycle: str
+    ) -> None:
+        """Hand an unordered cart, with its human edits, over to a new cycle."""
+        scope = (str(household_id), str(store_key))
+        rows = self._db.connection.execute(SQL_CART_BASELINE_LIST, (*scope, from_cycle)).fetchall()
+        with self._db.transaction() as conn:
+            for r in rows:
+                conn.execute(SQL_CART_BASELINE_UPSERT, (*scope, to_cycle, *tuple(r)))
+            conn.execute(SQL_CART_BASELINE_DELETE_CYCLE, (*scope, from_cycle))
+            conn.execute(SQL_HUMAN_CART_EDITS_COPY_CYCLE, (to_cycle, *scope, from_cycle, ""))
+
+    def last_written_cycle(
+        self, household_id: HouseholdId, store_key: StoreKey, cycle_id: str
+    ) -> str | None:
+        """The cycle written before this one, if nothing was written for this one yet."""
+        scope = (str(household_id), str(store_key), cycle_id)
+        used = self._db.connection.execute(SQL_CART_WRITE_LEDGER_COUNT_CYCLE, scope).fetchone()
+        if used is not None and int(used[0]) > 0:
+            return None
+        row = self._db.connection.execute(
+            SQL_CART_WRITE_LEDGER_LATEST_OTHER_CYCLE, scope
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def carry_edits(
+        self,
+        household_id: HouseholdId,
+        store_key: StoreKey,
+        from_cycle: str,
+        to_cycle: str,
+        *,
+        since: datetime | None,
+    ) -> None:
+        """Remember what the household changed in the cart since it last paid."""
+        since_iso = format_utc(since) if since is not None else ""
+        with self._db.transaction() as conn:
+            conn.execute(
+                SQL_HUMAN_CART_EDITS_COPY_CYCLE,
+                (to_cycle, str(household_id), str(store_key), from_cycle, since_iso),
+            )
 
     def record_human_edits(
         self,
@@ -777,7 +1088,7 @@ class SqliteCartSyncStore:
             for item in edits:
                 agent_qty = standing_by_sku.get(item.sku_id)
                 human_qty = item.human_quantity_milli
-                if human_qty == 0 and (agent_qty or 0) > 0:
+                if human_qty == 0:
                     kind = "removed"
                 elif agent_qty is None or agent_qty == 0:
                     kind = "added"
@@ -825,7 +1136,7 @@ class SqliteCartSyncStore:
                     str(plan.household_id),
                     str(plan.store_key),
                     plan.cycle_id,
-                    None,
+                    plan.proposal_id,
                     plan.authority,
                     plan.source,
                     plan.idempotency_key,
@@ -1088,6 +1399,15 @@ def get_cart_proposal(
 ) -> StoredProposal | None:
     row = db.connection.execute(SQL_CART_PROPOSAL_GET, (str(household_id), proposal_id)).fetchone()
     return _row_to_stored_proposal(db, tuple(row)) if row is not None else None
+
+
+def get_latest_cart_proposal_id(
+    db: Database, household_id: HouseholdId, store_key: StoreKey
+) -> int | None:
+    row = db.connection.execute(
+        SQL_CART_PROPOSAL_LATEST_ID, (str(household_id), str(store_key))
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else None
 
 
 def get_latest_cart_proposal(

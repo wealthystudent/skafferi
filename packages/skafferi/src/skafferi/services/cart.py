@@ -4,7 +4,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from typing import Literal, cast
 
@@ -14,6 +14,7 @@ from skafferi.cart_sync.budget_watch import (
     BudgetWatchState,
     evaluate_budget_watch,
 )
+from skafferi.cart_sync.diff import CYCLE_ENDED_SHARE
 from skafferi.cart_sync.ports import AmendOrderRequest, ApplyCartContext
 from skafferi.clock import format_utc, parse_utc
 from skafferi.composer.models import (
@@ -25,6 +26,7 @@ from skafferi.identity.allergens import AllergenVerdict
 from skafferi.identity.cart_contract import (
     AppliedCartDelta,
     ApplyCartResult,
+    CartBlocker,
     CartGatewayError,
     CartWritePlan,
     DesiredCartLine,
@@ -41,13 +43,30 @@ from skafferi.identity.taxonomy import CategoryMapping, Dept, RawCategoryContext
 from skafferi.inventory import InventoryParams, project_pantry
 from skafferi.learning.ramp import compute_confidence_ramp
 from skafferi.locale import get_locale
-from skafferi.presence import PresenceCalendar
 from skafferi.providers.context import ProviderHandle
 from skafferi.providers.errors import ProviderAuthError, ProviderError
 from skafferi.providers.models import CartLineTarget, ProviderCart, ProviderProduct
+from skafferi.services.cycles import (
+    DEFAULT_HORIZON_DAYS,
+    EARLY_DELIVERY_DAYS,
+    MAX_HORIZON_DAYS,
+    SIGNAL_PROPOSAL_INPUTS,
+    CycleWindow,
+    cycle_inputs_revision,
+    default_horizon_days,
+    is_dinner_wanted,
+    list_cycle_dinners,
+    list_declined_staples,
+    list_live_cycles,
+    list_week_dinners,
+    list_weekly_orders,
+    load_presence_calendar,
+    planned_portions,
+    usual_portions,
+)
 from skafferi.services.guards import ServiceError, ServiceGuards
 from skafferi.services.stock_check import (
-    SIGNAL_PROPOSAL_INPUTS,
+    ActiveCycleInfo,
     compute_cycle_input_fingerprint,
     compute_stocktake_candidates,
     hydrate_proposal_inputs,
@@ -75,6 +94,7 @@ from skafferi.store.cart_repo import (
     get_cart_proposal,
     get_latest_applied_write_ledger,
     get_latest_cart_proposal,
+    get_latest_cart_proposal_id,
     get_latest_offers_for_skus,
     get_order_amendment,
     get_sku_by_id,
@@ -97,10 +117,9 @@ from skafferi.store.domain_repo import (
     get_latest_written_recipe,
     get_recipe,
     insert_implicit_signal,
-    list_active_presence_slots,
+    list_active_rules,
     list_active_settings,
     list_dinner_plan_with_recipes_cycle,
-    list_dinner_plan_with_recipes_range,
     list_pantry_rows,
     list_recent_scorecards,
     list_unshown_lessons,
@@ -110,6 +129,7 @@ from skafferi.store.domain_repo import (
 from skafferi.store.poll_state import load_poll_record, save_poll_state
 from skafferi.store.sql import (
     SQL_CART_BASELINE_LIST,
+    SQL_CART_PROPOSAL_LATEST_APPLIED,
     SQL_HUMAN_CART_EDITS_LIST,
     SQL_OFFER_OBSERVATION_LATEST_AS_OF,
     SQL_OFFER_OBSERVATION_UPSERT,
@@ -117,7 +137,6 @@ from skafferi.store.sql import (
     SQL_PURCHASE_EVENT_GET_BY_REF,
     SQL_PURCHASE_EVENT_LIST_ACTIVE_OPEN,
     SQL_PURCHASE_EVENT_NEXT_OPEN_CUTOFF,
-    SQL_PURCHASE_EVENT_PLACED_AFTER,
     SQL_PURCHASE_LINE_LIST_FOR_PURCHASE,
     SQL_SKU_CONCEPT_PREFIX_BY_STORE,
     SQL_SKU_FROZEN_NAMES_BY_IDS,
@@ -297,17 +316,7 @@ def _provider_cart_to_live_state(
     ]
     sha = hashlib.sha256(json.dumps(snap_payload).encode()).hexdigest()
 
-    baseline_rows = db.connection.execute(
-        SQL_CART_BASELINE_LIST, (str(household_id), str(store_key), cycle_id)
-    ).fetchall()
-    placed_after = False
-    if baseline_rows:
-        latest_written = max(str(r[6]) for r in baseline_rows)
-        cnt_row = db.connection.execute(
-            SQL_PURCHASE_EVENT_PLACED_AFTER,
-            (str(household_id), str(store_key), latest_written),
-        ).fetchone()
-        placed_after = cnt_row is not None and int(cnt_row[0]) > 0
+    placed_after = SqliteCartSyncStore(db).is_ordered(household_id, store_key, cycle_id)
 
     return LiveCartState(
         snapshot_sha256=sha,
@@ -339,6 +348,16 @@ class ProviderCartGateway:
         self._on = on
         self._now = now
         self._fallback_delivery_fee_minor = fallback_delivery_fee_minor
+
+    def for_cycle(self, cycle_id: str) -> "ProviderCartGateway":
+        return ProviderCartGateway(
+            db=self._db,
+            provider=self._provider,
+            cycle_id=cycle_id,
+            on=self._on,
+            now=self._now,
+            fallback_delivery_fee_minor=self._fallback_delivery_fee_minor,
+        )
 
     async def read_live_cart(self, household_id: HouseholdId, store_key: StoreKey) -> LiveCartState:
         if self._provider.cart is None:
@@ -384,6 +403,9 @@ class ProviderCartGateway:
                 except (WafChallengeError, TransportError, ProviderError):
                     recent = ()
                 for p in recent:
+                    if self._is_known_order(household_id, store_key, p.external_ref):
+                        # Already judged above by when it was placed, not when it arrives.
+                        continue
                     if p.status.value in ("placed", "amendable", "in_flight", "delivered") and (
                         (p.occurred_at is not None and p.occurred_at > latest_written)
                         or (p.occurred_on is not None and p.occurred_on >= latest_written.date())
@@ -396,6 +418,16 @@ class ProviderCartGateway:
                             placed_order_after_baseline=True,
                         )
         return live
+
+    def _is_known_order(
+        self, household_id: HouseholdId, store_key: StoreKey, external_ref: str
+    ) -> bool:
+        return (
+            self._db.connection.execute(
+                SQL_PURCHASE_EVENT_GET_BY_REF, (str(household_id), str(store_key), external_ref)
+            ).fetchone()
+            is not None
+        )
 
     async def check_availability_and_prices(
         self, store_key: StoreKey, sku_ids: Sequence[SkuId]
@@ -539,6 +571,15 @@ class ProviderCartGateway:
         return tuple(verified), post_live, all_verified
 
 
+def _format_portions(portions: float | None) -> str | None:
+    return f"{round(portions * 2) / 2:g}" if portions is not None else None
+
+
+def _stated_delivery(detail: Mapping[str, object]) -> date | None:
+    raw = detail.get("delivery_on")
+    return date.fromisoformat(raw) if isinstance(raw, str) else None
+
+
 class CartService:
     """Unified cart, composer, apply_cart, slot, amend, product search, and card-view service."""
 
@@ -566,8 +607,8 @@ class CartService:
     def household_id(self) -> HouseholdId:
         return self._guards.household_id
 
-    def _active_cycle(self, on: date) -> tuple[str, date]:
-        info = resolve_active_cycle(
+    def _cycle_info(self, on: date) -> ActiveCycleInfo:
+        return resolve_active_cycle(
             self._db,
             household_id=self.household_id,
             store_key=self._store_key,
@@ -575,7 +616,339 @@ class CartService:
             now=self._guards.clock.now(),
             tz=self._guards.timezone,
         )
+
+    def _active_cycle(self, on: date) -> tuple[str, date]:
+        info = self._cycle_info(on)
         return info.cycle_id, info.anchor_on
+
+    def _default_horizon(self, on: date) -> int:
+        return default_horizon_days(
+            self._db, household_id=self.household_id, store_key=self._store_key, on=on
+        )
+
+    def _cycle_of_order(self, delivery_on: date | None, *, on: date) -> tuple[str, date]:
+        """The cycle an existing order belongs to, which may no longer be the active one."""
+        if delivery_on is not None:
+            live = list_live_cycles(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                on=on,
+                default_horizon=self._default_horizon(on),
+            )
+            for cycle in reversed(live):
+                if cycle.covers(delivery_on):
+                    return cycle.cycle_id, cycle.anchor_on
+        return self._active_cycle(on)
+
+    def _inputs_revision(
+        self,
+        cycle: CycleWindow,
+        *,
+        now: datetime,
+        delivery_on: date | None = None,
+        is_whole_window: bool = False,
+    ) -> str:
+        today = now.astimezone(self._guards.timezone).date()
+        return cycle_inputs_revision(
+            list_cycle_dinners(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                cycle=cycle,
+                now=now,
+                is_whole_window=is_whole_window,
+            ),
+            load_presence_calendar(
+                self._db,
+                household_id=self.household_id,
+                start_on=cycle.anchor_on,
+                end_on=cycle.end_on - timedelta(days=1),
+                now=now,
+            ),
+            # Yesterday's cart still holds yesterday's dinner.
+            shop_from=max(cycle.anchor_on, today, delivery_on or today),
+            usual=usual_portions(self._db, self.household_id),
+            hard_rules=tuple(
+                sorted(
+                    r.version_id
+                    for r in list_active_rules(self._db, self.household_id)
+                    if r.severity == "hard"
+                )
+            ),
+        )
+
+    def dinners_missed_by_delivery(self, cycle_id: str, delivery_on: date) -> list[str]:
+        """Evenings the cart was made for that come before this delivery, or that it now reaches."""
+        row, detail = self._applied_proposal(cycle_id)
+        if row is None or detail is None:
+            return []
+        now = self._guards.clock.now()
+        today = now.astimezone(self._guards.timezone).date()
+        window = CycleWindow(date.fromisoformat(cycle_id), row[1])
+        made_for = max(window.anchor_on, today, _stated_delivery(detail) or today)
+        arrives = max(window.anchor_on, today, delivery_on)
+        first, end = sorted((made_for, arrives))
+        calendar = load_presence_calendar(
+            self._db,
+            household_id=self.household_id,
+            start_on=window.anchor_on,
+            end_on=window.end_on - timedelta(days=1),
+            now=now,
+        )
+        return [
+            dinner.plan_date.isoformat()
+            for dinner, _rec in list_cycle_dinners(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                cycle=window,
+                now=now,
+                is_whole_window=detail.get("is_whole_window") is True,
+            )
+            if first <= dinner.plan_date < end and is_dinner_wanted(dinner, calendar)
+        ]
+
+    def _applied_proposal(
+        self, cycle_id: str
+    ) -> tuple[tuple[int, int] | None, Mapping[str, object] | None]:
+        """The proposal the cart was last filled from (id, horizon) and what it was based on."""
+        row = self._db.connection.execute(
+            SQL_CART_PROPOSAL_LATEST_APPLIED,
+            (str(self.household_id), str(self._store_key), cycle_id),
+        ).fetchone()
+        if row is None:
+            return None, None
+        signal = get_latest_implicit_signal_by_anchor(
+            self._db,
+            household_id=self.household_id,
+            kind=SIGNAL_PROPOSAL_INPUTS,
+            anchor_id=str(row[0]),
+        )
+        detail = signal.get("detail") if signal is not None else None
+        return (int(row[0]), int(row[1])), detail if isinstance(detail, Mapping) else None
+
+    def is_cart_outdated(self, cycle_id: str) -> bool:
+        """Have the plan, the pantry, who is home or the day changed since the cart was made?"""
+        row, detail = self._applied_proposal(cycle_id)
+        if row is None or detail is None:
+            return False
+        now = self._guards.clock.now()
+        window = CycleWindow(date.fromisoformat(cycle_id), int(row[1]))
+        active = self._cycle_info(now.astimezone(self._guards.timezone).date())
+        return detail.get("input_fingerprint") != compute_cycle_input_fingerprint(
+            anchor_on=window.anchor_on,
+            horizon_days=window.horizon_days,
+            pantry_revision=active.pantry_revision,
+            dinner_plan_updated_at=get_latest_dinner_plan_updated_at(
+                self._db,
+                household_id=self.household_id,
+                cycle_anchor_on=window.anchor_on,
+                cycle_end_on=window.end_on,
+            ),
+            schedule_override=active.schedule_override,
+            inputs_revision=self._inputs_revision(
+                window,
+                now=now,
+                delivery_on=_stated_delivery(detail),
+                is_whole_window=detail.get("is_whole_window") is True,
+            ),
+        )
+
+    async def _prepare_cart_cycle(self, cycle_id: str, gateway: ProviderCartGateway) -> None:
+        """Start from what is really standing: drop a delivered cart, take over an unordered one.
+
+        Without this, last cycle's lines look household-added and are never adjusted again.
+        """
+        now = self._guards.clock.now()
+        if self._cart_store.has_side_order(self.household_id, self._store_key, cycle_id):
+            await self._keep_standing_cart(cycle_id, gateway, now=now)
+        today = now.astimezone(self._guards.timezone).date()
+        self._cart_store.retire_ordered_cart(
+            self.household_id,
+            self._store_key,
+            cycle_id,
+            on=today,
+            weekly_ids={
+                o.purchase_id
+                for o in list_weekly_orders(
+                    self._db,
+                    household_id=self.household_id,
+                    store_key=self._store_key,
+                    since=today,
+                )
+            },
+        )
+        if self._cart_store.has_cancelled_order(self.household_id, self._store_key, cycle_id):
+            await self._forget_cancelled_cart(cycle_id, gateway)
+        previous = self._cart_store.previous_unordered_cycle(
+            self.household_id, self._store_key, cycle_id
+        )
+        if previous is None:
+            self._carry_edits_over(cycle_id)
+            await self._adopt_interrupted_write(cycle_id, gateway)
+            return
+        old_gateway = gateway.for_cycle(previous)
+        await self._adopt_interrupted_write(previous, old_gateway)
+        standing = self._cart_store.read_standing_baseline(
+            self.household_id, self._store_key, previous
+        )
+        try:
+            live = await old_gateway.read_live_cart(self.household_id, self._store_key)
+        except (CartGatewayError, TransportError, ProviderError):
+            return
+        present = {(ln.sku_id, ln.group_ref) for ln in live.lines if ln.quantity_milli > 0}
+        gone = sum(1 for key in standing if key not in present)
+        # Moving the delivery does not undo that the household emptied or just paid for the cart.
+        # A new week does start afresh.
+        is_same_shop = (
+            date.fromisoformat(cycle_id) - date.fromisoformat(previous)
+        ).days < DEFAULT_HORIZON_DAYS
+        if not is_same_shop and (
+            live.placed_order_after_baseline or gone / len(standing) >= CYCLE_ENDED_SHARE
+        ):
+            return
+        self._cart_store.move_baseline(self.household_id, self._store_key, previous, cycle_id)
+
+    def _carry_edits_over(self, cycle_id: str) -> None:
+        """An empty cart has nothing to take over, but what the household removed stays out."""
+        last = self._cart_store.last_written_cycle(self.household_id, self._store_key, cycle_id)
+        if last is None:
+            return
+        anchor, last_anchor = date.fromisoformat(cycle_id), date.fromisoformat(last)
+        if abs((anchor - last_anchor).days) >= DEFAULT_HORIZON_DAYS:
+            return
+        orders = list_weekly_orders(
+            self._db,
+            household_id=self.household_id,
+            store_key=self._store_key,
+            since=last_anchor - timedelta(days=MAX_HORIZON_DAYS),
+        )
+        self._cart_store.carry_edits(
+            self.household_id,
+            self._store_key,
+            last,
+            cycle_id,
+            since=max((o.ordered_at for o in orders), default=None),
+        )
+
+    def _blocked_products(self, sku_ids: Iterable[SkuId], *, now: datetime) -> set[SkuId]:
+        verdicts = evaluate_skus_hard_rules(self._db, self.household_id, tuple(sku_ids), now)
+        return {s for s, (verdict, _why) in verdicts.items() if verdict is AllergenVerdict.BLOCK}
+
+    def blocked_in_open_orders(self) -> list[dict[str, object]]:
+        """Products in orders not yet delivered that a hard rule now forbids."""
+        now = self._guards.clock.now()
+        today = now.astimezone(self._guards.timezone).date().isoformat()
+        out: list[dict[str, object]] = []
+        for order in self.show_open_order():
+            if order["occurred_on"] is not None and str(order["occurred_on"]) < today:
+                continue
+            lines = cast(list[dict[str, object]], order["lines"])
+            blocked = self._blocked_products(
+                (SkuId(int(str(ln["sku_id"]))) for ln in lines), now=now
+            )
+            out.extend(
+                {
+                    "purchase_id": order["purchase_id"],
+                    "external_ref": order["external_ref"],
+                    "sku_id": ln["sku_id"],
+                    "name": ln["name"],
+                }
+                for ln in lines
+                if int(str(ln["sku_id"])) in blocked
+            )
+        return out
+
+    async def drop_blocked_products(self, *, authority: PrincipalAuthority) -> dict[str, object]:
+        """After a new hard rule: take what it forbids out of the cart now, not at the cutoff."""
+        out: dict[str, object] = {
+            "cart_removed": [],
+            "cart_still_blocked": [],
+            "open_order_blocked": self.blocked_in_open_orders(),
+        }
+        if self._provider is None or self._provider.cart is None:
+            return out
+        provider = self._provider
+
+        async def _blocked_now() -> dict[SkuId, str]:
+            now = self._guards.clock.now()
+            on = now.astimezone(self._guards.timezone).date()
+            gateway = ProviderCartGateway(
+                db=self._db,
+                provider=provider,
+                cycle_id=self._active_cycle(on)[0],
+                on=on,
+                now=now,
+                fallback_delivery_fee_minor=0,
+            )
+            live = await gateway.read_live_cart(self.household_id, self._store_key)
+            in_cart = {ln.sku_id for ln in live.lines if ln.quantity_milli > 0}
+            blocked = self._blocked_products(sorted(in_cart), now=now)
+            skus = get_skus_by_ids(self._db, sorted(blocked))
+            return {s: skus[s].name for s in blocked if s in skus}
+
+        try:
+            before = await _blocked_now()
+            for sku_id in sorted(before):
+                try:
+                    await self.set_item_quantity(
+                        sku_id=sku_id, quantity_milli=0, authority=authority, actor="system"
+                    )
+                except (ServiceError, CartGatewayError, ProviderError, TransportError):
+                    continue  # reported below as still in the cart
+            after = await _blocked_now() if before else {}
+        except (ServiceError, CartGatewayError, ProviderError, TransportError):
+            out["cart_check_failed"] = True
+            return out
+        out["cart_removed"] = [name for s, name in sorted(before.items()) if s not in after]
+        out["cart_still_blocked"] = [name for _s, name in sorted(after.items())]
+        return out
+
+    async def _apply(
+        self, ctx: ApplyCartContext, plan: CartWritePlan, gateway: ProviderCartGateway
+    ) -> ApplyCartResult:
+        try:
+            return await apply_cart(ctx, plan)
+        except (CartGatewayError, TransportError, ProviderError):
+            # See right away what did land, before the household touches the cart.
+            await self._adopt_interrupted_write(ctx.cycle_id, gateway)
+            raise
+
+    async def _adopt_interrupted_write(self, cycle_id: str, gateway: ProviderCartGateway) -> None:
+        scope = (self.household_id, self._store_key, cycle_id)
+        if not self._cart_store.has_interrupted_write(*scope):
+            return
+        try:
+            live = await gateway.read_live_cart(self.household_id, self._store_key)
+        except (CartGatewayError, TransportError, ProviderError):
+            return
+        self._cart_store.adopt_interrupted_write(*scope, live)
+
+    async def _keep_standing_cart(
+        self, cycle_id: str, gateway: ProviderCartGateway, *, now: datetime
+    ) -> None:
+        """A small order of things that are also in the cart leaves the cart standing."""
+        scope = (self.household_id, self._store_key, cycle_id)
+        try:
+            live = await gateway.read_live_cart(self.household_id, self._store_key)
+        except (CartGatewayError, TransportError, ProviderError):
+            return
+        present = {(ln.sku_id, ln.group_ref) for ln in live.lines if ln.quantity_milli > 0}
+        self._cart_store.confirm_standing_cart(*scope, present, now)
+
+    async def _forget_cancelled_cart(self, cycle_id: str, gateway: ProviderCartGateway) -> None:
+        """A cancelled order took the cart with it, unless the store put the lines back."""
+        standing = self._cart_store.read_standing_baseline(
+            self.household_id, self._store_key, cycle_id
+        )
+        try:
+            live = await gateway.read_live_cart(self.household_id, self._store_key)
+        except (CartGatewayError, TransportError, ProviderError):
+            return
+        present = {(ln.sku_id, ln.group_ref) for ln in live.lines if ln.quantity_milli > 0}
+        if not present.intersection(standing):
+            self._cart_store.drop_baseline(self.household_id, self._store_key, cycle_id)
 
     def _apply_result_dict(self, res: ApplyCartResult) -> dict[str, object]:
         return {
@@ -1137,7 +1510,7 @@ class CartService:
     def explain_cart(self, *, cycle_id: str | None = None) -> dict[str, object]:
         now = self._guards.clock.now()
         on = now.astimezone(self._guards.timezone).date()
-        cid = cycle_id or on.isoformat()
+        cid = cycle_id or self._active_cycle(on)[0]
         latest = get_latest_cart_proposal(self._db, self.household_id, self._store_key, cid)
         settings = list_active_settings(self._db, self.household_id)
         edits = self.review_cart_edits(cycle_id=cid)
@@ -1174,7 +1547,7 @@ class CartService:
     def review_cart_edits(self, *, cycle_id: str | None = None) -> list[dict[str, object]]:
         now = self._guards.clock.now()
         on = now.astimezone(self._guards.timezone).date()
-        cid = cycle_id or on.isoformat()
+        cid = cycle_id or self._active_cycle(on)[0]
         rows = self._db.connection.execute(
             SQL_HUMAN_CART_EDITS_LIST, (str(self.household_id), str(self._store_key), cid)
         ).fetchall()
@@ -1319,12 +1692,16 @@ class CartService:
         *,
         cycle_anchor_on: date | None = None,
         horizon_days: int | None = None,
+        delivery_on: date | None = None,
         dry_run: bool = True,
         actor: Literal["mcp", "scheduler", "cli", "system"] = "mcp",
         scope: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, object]:
-        """Run deterministic composer over planned dinners & staples and persist cart_proposals."""
+        """Run deterministic composer over planned dinners & staples and persist cart_proposals.
+
+        With `delivery_on`, dinners before that day are left out: the food comes too late.
+        """
 
         async def _run(now: datetime, on: date, limits: LimitsSnapshot) -> dict[str, object]:
             cycle_info = resolve_active_cycle(
@@ -1346,15 +1723,57 @@ class CartService:
                 if isinstance(raw_target, (int, float))
                 else Money(250_000, self._currency)
             )
+            # The target covers one usual order, so a longer one-off cart gets a larger share.
+            usual_horizon = self._default_horizon(on)
+            if eff_horizon > usual_horizon:
+                target_money = Money(
+                    target_money.amount_minor * eff_horizon // usual_horizon, self._currency
+                )
 
-            planned_all = list_dinner_plan_with_recipes_cycle(self._db, self.household_id, anchor)
-            remaining_start = max(anchor, on)
-            horizon_end = anchor + timedelta(days=eff_horizon)
+            cycle = CycleWindow(anchor, eff_horizon)
+            if cycle.end_on < on:
+                raise ServiceError(
+                    "cart.cycle_in_past",
+                    f"The cycle from {anchor.isoformat()} ended on {cycle.end_on.isoformat()}",
+                )
+            # Asked to last longer, this delivery also buys what was planned for the next one.
+            is_whole_window = horizon_days is not None and actor != "scheduler"
+            planned_all = list_cycle_dinners(
+                self._db,
+                household_id=self.household_id,
+                store_key=self._store_key,
+                cycle=cycle,
+                now=now,
+                is_whole_window=is_whole_window,
+            )
+            remaining_start = max(anchor, on, delivery_on or on)
+            horizon_end = cycle.end_on
             planned = [
                 (entry, rec)
                 for entry, rec in planned_all
                 if remaining_start <= entry.plan_date < horizon_end
             ]
+            if not dry_run and self._provider is not None and self._provider.cart is not None:
+                await self._prepare_cart_cycle(
+                    cycle_id,
+                    ProviderCartGateway(
+                        db=self._db, provider=self._provider, cycle_id=cycle_id, on=on, now=now
+                    ),
+                )
+            # A preview shows the cart it would take over, without taking it over.
+            cart_cycle = (
+                self._cart_store.previous_unordered_cycle(
+                    self.household_id, self._store_key, cycle_id
+                )
+                if dry_run
+                else None
+            ) or cycle_id
+            human_edits_raw = self._cart_store.read_human_edits(
+                self.household_id, self._store_key, cart_cycle
+            )
+            standing = self._cart_store.read_standing_baseline(
+                self.household_id, self._store_key, cart_cycle
+            )
             hydrated = hydrate_proposal_inputs(
                 self._db,
                 household_id=self.household_id,
@@ -1366,11 +1785,34 @@ class CartService:
                 now=now,
                 consumption_model=self._consumption_model,
                 planned=planned,
+                # What already stands in the cart can keep replacing something sold out.
+                extra_sku_ids=(
+                    *human_edits_raw,
+                    *sorted({sku_id for sku_id, _group in standing}),
+                ),
+                stocked_since=(
+                    anchor - timedelta(days=EARLY_DELIVERY_DAYS)
+                    if cycle_info.ordered and anchor == cycle_info.anchor_on
+                    else None
+                ),
+                declined_staples=(
+                    list_declined_staples(
+                        self._db,
+                        household_id=self.household_id,
+                        store_key=self._store_key,
+                        cycle=cycle,
+                    )
+                    if cycle_info.ordered and anchor == cycle_info.anchor_on
+                    else frozenset()
+                ),
+                recipe_portions=(
+                    float(raw_portions)
+                    if isinstance(raw_portions := settings.get("recipe_portions"), (int, float))
+                    and raw_portions > 0
+                    else None
+                ),
             )
 
-            human_edits_raw = self._cart_store.read_human_edits(
-                self.household_id, self._store_key, cycle_id
-            )
             human_edits = tuple(
                 HumanEditSnapshot(
                     sku_id=sid,
@@ -1407,9 +1849,14 @@ class CartService:
                     dinner_needs=hydrated.dinner_allocation.needs,
                     offers=hydrated.offers,
                     rules=hydrated.rules,
-                    policies=hydrated.policies,
+                    # Nobody is home to eat it: no minimums, floors or restocks either.
+                    policies=() if hydrated.cycle_skipped else hydrated.policies,
                     substitutions=hydrated.substitutions,
-                    pantry=hydrated.dinner_allocation.remaining_pantry,
+                    pantry=(
+                        {}
+                        if hydrated.cycle_skipped
+                        else hydrated.dinner_allocation.remaining_pantry
+                    ),
                     pantry_usage=hydrated.pantry_usage,
                     refusal_signals=hydrated.refusal_signals,
                     refusals_applied_in_consumption=hydrated.refusals_applied_in_consumption,
@@ -1423,14 +1870,20 @@ class CartService:
                         if limits.max_cart_amount is not None
                         else None
                     ),
+                    max_line_quantity=limits.max_line_quantity,
                     delivery_fee_minor=est_fee or 0,
                     dry_run=dry_run,
                     stock_preallocated_for_dinners=True,
-                    pantry_low_concepts=hydrated.pantry_low_concepts,
+                    pantry_low_concepts=(
+                        frozenset() if hydrated.cycle_skipped else hydrated.pantry_low_concepts
+                    ),
                 )
             )
             dinner_upd_for_anchor = get_latest_dinner_plan_updated_at(
-                self._db, household_id=self.household_id, cycle_anchor_on=anchor
+                self._db,
+                household_id=self.household_id,
+                cycle_anchor_on=anchor,
+                cycle_end_on=cycle.end_on,
             )
             proposal_fp = compute_cycle_input_fingerprint(
                 anchor_on=anchor,
@@ -1438,6 +1891,9 @@ class CartService:
                 pantry_revision=cycle_info.pantry_revision,
                 dinner_plan_updated_at=dinner_upd_for_anchor,
                 schedule_override=cycle_info.schedule_override,
+                inputs_revision=self._inputs_revision(
+                    cycle, now=now, delivery_on=delivery_on, is_whole_window=is_whole_window
+                ),
             )
             stored: StoredProposal = save_cart_proposal(
                 self._db,
@@ -1464,6 +1920,11 @@ class CartService:
                     "input_fingerprint": proposal_fp,
                     "pantry_revision": cycle_info.pantry_revision,
                     "horizon_days": eff_horizon,
+                    "is_explicit_date": cycle_anchor_on is not None,
+                    "is_whole_window": is_whole_window,
+                    "delivery_on": delivery_on.isoformat() if delivery_on is not None else None,
+                    "is_stated_delivery": delivery_on is not None and actor != "scheduler",
+                    "is_held": proposal.budget.hold_cart_write,
                 },
                 now=now,
             )
@@ -1477,6 +1938,16 @@ class CartService:
                 "currency": stored.currency,
                 "budget_status": proposal.budget.status,
                 "warnings": [w.code for w in proposal.warnings],
+                "cycle_skipped": hydrated.cycle_skipped,
+                "dinners_not_needed": [d.isoformat() for d in hydrated.away_dinners],
+                # Nothing was bought for these: the recipe has no products to buy.
+                "dinners_without_ingredients": [
+                    entry.plan_date.isoformat()
+                    for entry, rec in planned
+                    if rec is not None
+                    and not rec.ingredients
+                    and entry.plan_date not in hydrated.away_dinners
+                ],
                 "lines": [
                     {
                         "sku_id": int(ln.sku_id),
@@ -1499,6 +1970,7 @@ class CartService:
             args_for_hash={
                 "cycle_anchor_on": cycle_anchor_on.isoformat() if cycle_anchor_on else None,
                 "horizon_days": horizon_days,
+                "delivery_on": delivery_on.isoformat() if delivery_on else None,
                 "dry_run": dry_run,
             },
             idempotency_key=idempotency_key,
@@ -1524,8 +1996,26 @@ class CartService:
             stored = get_cart_proposal(self._db, self.household_id, proposal_id)
             if stored is None:
                 raise ServiceError("cart.proposal_not_found", f"Proposal {proposal_id} not found")
-            active_cycle_id, _anchor = self._active_cycle(on)
-            if stored.cycle_id != active_cycle_id:
+            current_cycle = self._cycle_info(on)
+            active_cycle_id = current_cycle.cycle_id
+            stored_window = CycleWindow(stored.cycle_anchor_on, stored.horizon_days)
+            # A cart just built for another delivery date is a deliberate choice, not a stale one.
+            prop_sig = get_latest_implicit_signal_by_anchor(
+                self._db,
+                household_id=self.household_id,
+                kind=SIGNAL_PROPOSAL_INPUTS,
+                anchor_id=str(stored.proposal_id),
+            )
+            raw_prop_detail = prop_sig.get("detail") if prop_sig is not None else None
+            prop_detail = raw_prop_detail if isinstance(raw_prop_detail, Mapping) else {}
+            is_explicit_cycle = (
+                current_cycle.schedule_override is None
+                and stored_window.end_on > on
+                and prop_detail.get("is_explicit_date", True) is True
+                and stored.proposal_id
+                == get_latest_cart_proposal_id(self._db, self.household_id, self._store_key)
+            )
+            if stored.cycle_id != active_cycle_id and not is_explicit_cycle:
                 raise ServiceError(
                     "cart.stale_proposal",
                     f"Proposal {proposal_id} belongs to cycle {stored.cycle_id} "
@@ -1543,33 +2033,25 @@ class CartService:
 
             # Verify pantry, dinner_plan, and schedule inputs have not changed since proposal build
             # (catches backdated photo confirmations, same-second mutations, and override changes).
-            current_cycle = resolve_active_cycle(
-                self._db,
-                household_id=self.household_id,
-                store_key=self._store_key,
-                on=on,
-                now=now,
-                tz=self._guards.timezone,
-            )
             current_dinner_upd = get_latest_dinner_plan_updated_at(
                 self._db,
                 household_id=self.household_id,
                 cycle_anchor_on=stored.cycle_anchor_on,
+                cycle_end_on=stored_window.end_on,
             )
             current_fp = compute_cycle_input_fingerprint(
                 anchor_on=stored.cycle_anchor_on,
-                horizon_days=current_cycle.horizon_days,
+                horizon_days=stored.horizon_days,
                 pantry_revision=current_cycle.pantry_revision,
                 dinner_plan_updated_at=current_dinner_upd,
                 schedule_override=current_cycle.schedule_override,
+                inputs_revision=self._inputs_revision(
+                    stored_window,
+                    now=now,
+                    delivery_on=_stated_delivery(prop_detail),
+                    is_whole_window=prop_detail.get("is_whole_window") is True,
+                ),
             )
-            prop_sig = get_latest_implicit_signal_by_anchor(
-                self._db,
-                household_id=self.household_id,
-                kind=SIGNAL_PROPOSAL_INPUTS,
-                anchor_id=str(stored.proposal_id),
-            )
-            raw_prop_detail = prop_sig.get("detail") if prop_sig is not None else None
             if isinstance(raw_prop_detail, Mapping):
                 recorded_fp = raw_prop_detail.get("input_fingerprint")
                 if isinstance(recorded_fp, str) and recorded_fp != current_fp:
@@ -1597,6 +2079,26 @@ class CartService:
                         "cart.stale_inputs",
                         "Dinner plan changed after proposal was built; rebuild cart before syncing",
                     )
+
+            if prop_detail.get("is_held") is True:
+                # Too expensive even without the optional lines: leave the cart as it stands.
+                reason = Reason("cart_sync.ceiling_exceeded_held")
+                held = ApplyCartResult(
+                    status="blocked_ceiling",
+                    applied_deltas=(),
+                    projected_total=Money(
+                        stored.total_minor + stored.delivery_fee_minor, stored.currency
+                    ),
+                    human_lines_preserved=(),
+                    blockers=(CartBlocker(code=reason.code, reason=reason),),
+                    baseline_updated=False,
+                )
+                self._raise_blocker_inbox_if_needed(held, now=now)
+                return {
+                    **self._apply_result_dict(held),
+                    "proposal_id": stored.proposal_id,
+                    "cycle_id": stored.cycle_id,
+                }
 
             desired: list[DesiredCartLine] = []
             for ln in stored.lines:
@@ -1662,8 +2164,11 @@ class CartService:
                 idempotency_key=scoped_idem,
                 args_sha256=plan_sha,
                 dry_run=dry_run,
+                proposal_id=stored.proposal_id,
             )
-            res = await apply_cart(ctx, plan)
+            if not dry_run:
+                await self._prepare_cart_cycle(stored.cycle_id, gateway)
+            res = await self._apply(ctx, plan, gateway)
             stand_ins_applied: list[dict[str, object]] = []
             skipped_sold_out: list[dict[str, object]] = []
             if res.status == "blocked_sold_out" and not dry_run:
@@ -1751,8 +2256,9 @@ class CartService:
                             idempotency_key=plan.idempotency_key,
                             args_sha256=plan.args_sha256,
                             dry_run=plan.dry_run,
+                            proposal_id=plan.proposal_id,
                         )
-                        res = await apply_cart(ctx, repaired_plan)
+                        res = await self._apply(ctx, repaired_plan, gateway)
             if res.status == "applied":
                 mark_proposal_applied(self._db, self.household_id, stored.proposal_id)
             self._raise_blocker_inbox_if_needed(res, now=now)
@@ -1802,7 +2308,7 @@ class CartService:
                     "sku.not_found",
                     f"sku_id {int(sku_id)} belongs to {sku.store_key}, not {self._store_key}",
                 )
-            cid = cycle_id or on.isoformat()
+            cid = cycle_id or self._active_cycle(on)[0]
             fallback_fee = await self._resolve_conservative_slot_fee_minor(
                 on=on, now=now, require_live=True
             )
@@ -1864,7 +2370,26 @@ class CartService:
                 args_sha256=plan_sha,
                 dry_run=dry_run,
             )
-            res = await apply_cart(ctx, plan)
+            if not dry_run:
+                await self._prepare_cart_cycle(cid, gateway)
+            previous_ask = self._cart_store.read_desk_edits(
+                self.household_id, self._store_key, cid
+            ).get(sku_id)
+            if previous_ask is not None:
+                # A new request replaces the last one instead of being blocked by it.
+                self._cart_store.clear_human_edit(self.household_id, self._store_key, cid, sku_id)
+            res = await self._apply(ctx, plan, gateway)
+            applied = res.status == "applied" and not any(
+                h.sku_id == sku_id for h in res.human_lines_preserved
+            )
+            if applied and not dry_run:
+                self._cart_store.record_desk_edit(
+                    self.household_id, self._store_key, cid, sku_id, quantity_milli, now
+                )
+            elif previous_ask is not None:
+                self._cart_store.record_desk_edit(
+                    self.household_id, self._store_key, cid, sku_id, previous_ask, now
+                )
             self._raise_blocker_inbox_if_needed(res, now=now)
             return self._apply_result_dict(res)
 
@@ -1897,7 +2422,7 @@ class CartService:
         provider = self._provider
 
         async def _run(now: datetime, on: date, limits: LimitsSnapshot) -> dict[str, object]:
-            cid = cycle_id or on.isoformat()
+            cid = cycle_id or self._active_cycle(on)[0]
             entry = (
                 get_write_ledger_entry(self._db, write_id)
                 if write_id is not None
@@ -2069,6 +2594,9 @@ class CartService:
                     "reserved": False,
                     "preserved_human_slot": True,
                     "slot_ref": existing_selected.slot_ref,
+                    "delivery_on": existing_selected.starts_at.astimezone(self._guards.timezone)
+                    .date()
+                    .isoformat(),
                     "cutoff_at": format_utc(existing_selected.cutoff_at),
                 }
 
@@ -2167,6 +2695,9 @@ class CartService:
                 "reserved": True,
                 "preserved_human_slot": False,
                 "slot_ref": res.slot_ref,
+                "delivery_on": chosen.starts_at.astimezone(self._guards.timezone)
+                .date()
+                .isoformat(),
                 "unattended": res.unattended,
                 "cutoff_at": format_utc(chosen.cutoff_at),
             }
@@ -2205,6 +2736,13 @@ class CartService:
                 if order_row is not None and order_row[10] is not None
                 else None
             )
+
+            delivery_on = (
+                date.fromisoformat(str(order_row[8]))
+                if order_row is not None and order_row[8] is not None
+                else None
+            )
+            cycle_id, cycle_anchor_on = self._cycle_of_order(delivery_on, on=on)
 
             amendable = await amend_api.get_amendable_items(external_ref)
             ordered_by_ref = {item.ref: item.quantity_ordered for item in amendable}
@@ -2263,8 +2801,8 @@ class CartService:
                     household_id=self.household_id,
                     store_key=self._store_key,
                     external_ref=external_ref,
-                    cycle_id=on.isoformat(),
-                    cycle_anchor_on=on,
+                    cycle_id=cycle_id,
+                    cycle_anchor_on=cycle_anchor_on,
                     baseline=ordered_by_ref,
                     extra=dict(existing_amend.extra) if existing_amend is not None else {},
                     agent_removed=agent_removed,
@@ -2297,23 +2835,26 @@ class CartService:
     ) -> WeekView:
         now = self._guards.clock.now()
         on = now.astimezone(self._guards.timezone).date()
-        anchor = cycle_anchor_on or on
-        if preloaded is not None:
-            joined = tuple(preloaded)
-        else:
-            joined = list_dinner_plan_with_recipes_cycle(self._db, self.household_id, anchor)
-            if not joined:
-                joined = list_dinner_plan_with_recipes_range(
-                    self._db, self.household_id, anchor, anchor + timedelta(days=6)
-                )
-        slots = list_active_presence_slots(
+        anchor = cycle_anchor_on or self._cycle_info(on).anchor_on
+        last_day = anchor + timedelta(days=DEFAULT_HORIZON_DAYS - 1)
+        joined = (
+            tuple(preloaded)
+            if preloaded is not None
+            else list_week_dinners(self._db, household_id=self.household_id, anchor=anchor)
+        )
+        calendar = load_presence_calendar(
             self._db,
             household_id=self.household_id,
             start_on=anchor,
-            end_on=anchor + timedelta(days=6),
+            end_on=max([last_day, *(row.plan_date for row, _rec in joined)]),
+            now=now,
         )
         away_dates = {
-            date.fromisoformat(str(s["slot_date"])) for s in slots if s["occasion"] == "away"
+            row.plan_date
+            for row, _rec in joined
+            if row.recipe_id is not None
+            and row.status not in ("skipped", "dropped", "cooked")
+            and not is_dinner_wanted(row, calendar)
         }
 
         # Lightweight frozen-only lookup across the week in ONE indexed query.
@@ -2354,8 +2895,14 @@ class CartService:
                 deadline_local = f"{weekdays_lbl[cutoff_local_date.weekday()]} {time_str}"
 
         weekdays = _WEEKDAYS_NB if self._locale_code == "nb" else _WEEKDAYS_EN
+        usual = (
+            usual_portions(self._db, self.household_id)
+            if any(row.portions is None for row, _rec in joined)
+            else None
+        )
         days: list[WeekDayView] = []
         for row, rec in joined:
+            portions = planned_portions(row, rec, calendar, usual=usual)
             status = map_dinner_plan_status(
                 row.status,
                 is_away=row.plan_date in away_dates,
@@ -2377,7 +2924,7 @@ class CartService:
                     title=rec.title if rec is not None else "-",
                     recipe_id=row.recipe_id,
                     minutes=rec.prep_minutes if rec is not None else None,
-                    portions=f"{row.portions:g}" if row.portions is not None else None,
+                    portions=_format_portions(portions),
                     status=status,
                     image_url=rec.image_url if rec is not None else None,
                     chosen_by=row.chosen_by,
@@ -2399,11 +2946,10 @@ class CartService:
         preloaded: tuple[StoredDinnerPlanRow | None, StoredRecipe] | None = None,
     ) -> RecipeView:
         effective_portions: float | None = None
+        plan_row: StoredDinnerPlanRow | None = None
         rec: StoredRecipe | None = None
         if preloaded is not None:
             plan_row, rec = preloaded
-            if plan_row is not None and plan_row.portions is not None:
-                effective_portions = plan_row.portions
         else:
             rid = recipe_id
             if rid is None and plan_date is not None:
@@ -2411,8 +2957,6 @@ class CartService:
                 if joined is not None:
                     plan_row, rec = joined
                     rid = plan_row.recipe_id
-                    if plan_row.portions is not None:
-                        effective_portions = plan_row.portions
             elif rid is not None:
                 rec = get_recipe(self._db, self.household_id, rid)
             if rid is None:
@@ -2420,9 +2964,22 @@ class CartService:
             if rec is None:
                 raise ServiceError("meals.recipe_not_found", f"Recipe {rid!r} not found")
 
+        if plan_row is not None:
+            effective_portions = plan_row.portions
+            if effective_portions is None:
+                evening = load_presence_calendar(
+                    self._db,
+                    household_id=self.household_id,
+                    start_on=plan_row.plan_date,
+                    end_on=plan_row.plan_date,
+                    now=self._guards.clock.now(),
+                )
+                effective_portions = planned_portions(
+                    plan_row, rec, evening, usual=usual_portions(self._db, self.household_id)
+                )
         if effective_portions is None and rec.default_portions is not None:
             effective_portions = rec.default_portions
-        portions_str = f"{effective_portions:g}" if effective_portions is not None else None
+        portions_str = _format_portions(effective_portions)
 
         # Bulk-fetch all ingredient SKUs in ONE query instead of N+1.
         ing_sids = [
@@ -2533,7 +3090,13 @@ class CartService:
             currency=self._currency,
         )
         if ranked:
-            cal = PresenceCalendar((), at=now)
+            cal = load_presence_calendar(
+                self._db,
+                household_id=self.household_id,
+                start_on=on - timedelta(days=120),
+                end_on=on,
+                now=now,
+            )
             cand_items: list[StockCheckItemView] = []
             for cand in ranked[:10]:
                 sku = skus_by_id.get(cand.sku_id)
@@ -2677,7 +3240,7 @@ class CartService:
     def build_cart_summary_view(self, *, cycle_id: str | None = None) -> CartSummaryView:
         now = self._guards.clock.now()
         on = now.astimezone(self._guards.timezone).date()
-        cid = cycle_id or on.isoformat()
+        cid = cycle_id or self._active_cycle(on)[0]
         latest = get_latest_cart_proposal(self._db, self.household_id, self._store_key, cid)
         settings = list_active_settings(self._db, self.household_id)
         raw_budget = settings.get("budget_target_minor")

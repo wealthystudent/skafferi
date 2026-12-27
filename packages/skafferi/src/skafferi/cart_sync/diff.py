@@ -16,6 +16,8 @@ from skafferi.identity.ids import SkuId
 from skafferi.identity.reason import Reason
 
 CYCLE_ENDED_SHARE: Final[float] = 0.90
+# Taking out one or two products is an edit, not an emptied cart.
+MIN_LINES_TO_EMPTY: Final[int] = 3
 QUANTITY_EPSILON_MILLI: Final[int] = 10
 
 
@@ -34,8 +36,12 @@ def detect_human_edits(
     standing: Mapping[tuple[SkuId, str], int],
     live: LiveCartState,
     existing_edits: Mapping[SkuId, tuple[str, int | None, int | None]],
+    wanted: frozenset[SkuId] = frozenset(),
 ) -> HumanEditDetection:
-    """Detect human edits with mass-empty guard, retraction, and union diff (Spec 03 §7.2)."""
+    """Detect human edits with mass-empty guard, retraction, and union diff (Spec 03 §7.2).
+
+    `wanted` are the products the agent puts in on a line of its own.
+    """
     live_by_key: dict[tuple[SkuId, str], int] = {}
     live_by_sku: dict[SkuId, int] = {}
     for ln in live.lines:
@@ -44,7 +50,7 @@ def detect_human_edits(
         live_by_sku[ln.sku_id] = live_by_sku.get(ln.sku_id, 0) + ln.quantity_milli
 
     # Mass-empty guard (CYCLE_ENDED_SHARE = 0.90): retain baseline, record zero removals.
-    if standing:
+    if len(standing) >= MIN_LINES_TO_EMPTY:
         absent_count = sum(1 for key in standing if live_by_key.get(key, 0) == 0)
         if (absent_count / len(standing)) >= CYCLE_ENDED_SHARE:
             return HumanEditDetection(
@@ -73,12 +79,20 @@ def detect_human_edits(
 
     all_keys = sorted(set(standing) | set(live_by_key))
     for key in all_keys:
-        sku_id, _group_ref = key
+        sku_id, group_ref = key
         standing_qty = standing.get(key, 0)
         live_qty = live_by_key.get(key, 0)
         if abs(live_qty - standing_qty) > QUANTITY_EPSILON_MILLI:
             theirs_keys.add(key)
             theirs_skus.add(sku_id)
+            if (
+                group_ref
+                and key not in standing
+                and sku_id in wanted
+                and sku_id not in existing_edits
+            ):
+                # Part of what is needed, through a list or recipe. It says nothing about the rest.
+                continue
             preserved.append(
                 PreservedHumanLine(
                     sku_id=sku_id,
@@ -93,6 +107,21 @@ def detect_human_edits(
                     sku_id=sku_id,
                     reason=Reason("cart_sync.human_edit_preserved", {"quantity": live_qty // 1000}),
                     human_quantity_milli=live_qty,
+                )
+            )
+
+    # Something the household added earlier and has now taken out again stays out.
+    for sku_id in sorted(retracted):
+        human_q = existing_edits[sku_id][2]
+        key = (sku_id, "")
+        if (human_q or 0) > 0 and live_by_sku.get(sku_id, 0) == 0 and sku_id not in theirs_skus:
+            theirs_keys.add(key)
+            theirs_skus.add(sku_id)
+            preserved.append(
+                PreservedHumanLine(
+                    sku_id=sku_id,
+                    reason=Reason("cart_sync.human_edit_preserved", {"quantity": 0}),
+                    human_quantity_milli=0,
                 )
             )
 
@@ -131,13 +160,20 @@ def compute_own_deltas(
     target_ownership: dict[tuple[SkuId, str], int] = dict(standing)
 
     if plan.source == "compose":
+        household_qty: dict[SkuId, int] = {}
+        for (sku_id, group_ref), qty in live_by_key.items():
+            if group_ref and (sku_id, group_ref) not in standing:
+                household_qty[sku_id] = household_qty.get(sku_id, 0) + qty
         candidate_keys = sorted(set(standing) | set(desired_by_key))
         for key in candidate_keys:
             sku_id, group_ref = key
-            if key in theirs_keys and not override_allowed:
+            if key in theirs_keys:
+                # A rebuild never undoes what the household did in the store, whoever starts it.
                 continue
             live_qty = live_by_key.get(key, 0)
             target_qty = desired_by_key[key][0] if key in desired_by_key else 0
+            # What the household put in through a list or recipe covers the same need.
+            target_qty = max(0, target_qty - household_qty.get(sku_id, 0))
             if target_qty == 0 and key not in standing:
                 continue
             if target_qty > 0:

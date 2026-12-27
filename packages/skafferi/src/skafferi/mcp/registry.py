@@ -4,10 +4,11 @@
 
 import hashlib
 import json
+import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from skafferi.cards import CardKind
 from skafferi.cards import render as render_card
@@ -19,6 +20,7 @@ from skafferi.learning.models import LessonKind
 from skafferi.meals.models import DinnerRating, DinnerStatus
 from skafferi.presence.models import Occasion
 from skafferi.services.container import ServiceContainer
+from skafferi.services.cycles import is_delivery_for_cycle
 from skafferi.services.guards import ServiceError
 from skafferi.services.stock_check import StorageFilter
 from skafferi.services.views import CardView
@@ -88,6 +90,10 @@ def canonical_args_sha256(args: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+# SQLite stores 64 bit integers; anything near that is a mistake, not a quantity.
+_MAX_INT: Final = 2**53
+
+
 def _req_str(args: Mapping[str, object], key: str) -> str:
     val = args.get(key)
     if not isinstance(val, str) or not val.strip():
@@ -106,27 +112,35 @@ def _opt_str(args: Mapping[str, object], key: str) -> str | None:
 
 
 def _req_int(args: Mapping[str, object], key: str) -> int:
-    val = args.get(key)
-    if isinstance(val, bool) or not isinstance(val, int):
+    val = _opt_int(args, key)
+    if val is None:
         raise ServiceError("mcp.invalid_argument", f"Missing required integer argument: {key}")
     return val
 
 
-def _opt_int(args: Mapping[str, object], key: str) -> int | None:
+def _opt_int(
+    args: Mapping[str, object], key: str, *, low: int | None = None, high: int | None = None
+) -> int | None:
     val = args.get(key)
     if val is None:
         return None
-    if isinstance(val, bool) or not isinstance(val, int):
+    if isinstance(val, bool) or not isinstance(val, int) or abs(val) > _MAX_INT:
         raise ServiceError("mcp.invalid_argument", f"Argument {key} must be an integer")
+    if low is not None and val < low:
+        raise ServiceError("mcp.invalid_argument", f"Argument {key} must be at least {low}")
+    if high is not None and val > high:
+        raise ServiceError("mcp.invalid_argument", f"Argument {key} must be at most {high}")
     return val
 
 
-def _opt_float(args: Mapping[str, object], key: str) -> float | None:
+def _opt_float(args: Mapping[str, object], key: str, *, above: float | None = None) -> float | None:
     val = args.get(key)
     if val is None:
         return None
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         raise ServiceError("mcp.invalid_argument", f"Argument {key} must be a number")
+    if above is not None and val <= above:
+        raise ServiceError("mcp.invalid_argument", f"Argument {key} must be more than {above:g}")
     return float(val)
 
 
@@ -137,6 +151,10 @@ def _opt_bool(args: Mapping[str, object], key: str, default: bool = False) -> bo
     if not isinstance(val, bool):
         raise ServiceError("mcp.invalid_argument", f"Argument {key} must be a boolean")
     return val
+
+
+def _opt_nullable_bool(args: Mapping[str, object], key: str) -> bool | None:
+    return None if args.get(key) is None else _opt_bool(args, key)
 
 
 def _opt_date(args: Mapping[str, object], key: str) -> date | None:
@@ -292,7 +310,8 @@ async def _h_get_dinners(
         return ToolDispatchOutcome(data=data, embedded_card=card_att)
 
     anchor = _opt_date(args, "cycle_anchor_on")
-    days = max(1, min(_opt_int(args, "days") or 7, 14))
+    raw_days = _opt_int(args, "days", low=1)
+    days = min(raw_days, 21) if raw_days is not None else None
     loaded_week = services.meals.load_dinners_with_recipes(cycle_anchor_on=anchor, days=days)
     data = services.meals.show_dinners(cycle_anchor_on=anchor, days=days, preloaded=loaded_week)
     card_att = None
@@ -318,7 +337,7 @@ async def _h_search_products(
     services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
     query = _req_str(args, "query")
-    limit = _opt_int(args, "limit") or 20
+    limit = _opt_int(args, "limit", low=1) or 20
     use_live = False if ctx.scope == "mcp_read" else _opt_bool(args, "use_live", True)
     hits = await services.cart.search_products(
         query=query, limit=max(1, min(limit, 50)), use_live=use_live
@@ -330,7 +349,7 @@ async def _h_search_recipes(
     services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
     query = _req_str(args, "query")
-    limit = _opt_int(args, "limit") or 20
+    limit = _opt_int(args, "limit", low=1) or 20
     include_store = False if ctx.scope == "mcp_read" else _opt_bool(args, "include_store", True)
     hits = await services.meals.search_recipes(
         query=query, limit=max(1, min(limit, 50)), include_store=include_store
@@ -354,7 +373,7 @@ async def _h_show_open_order(
 async def _h_get_retro_evidence(
     services: ServiceContainer, _ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
-    limit = _opt_int(args, "limit") or 50
+    limit = _opt_int(args, "limit", low=1) or 50
     return ToolDispatchOutcome(
         data=services.retro.get_retro_evidence(limit=max(1, min(limit, 200)))
     )
@@ -363,7 +382,7 @@ async def _h_get_retro_evidence(
 async def _h_get_scorecard_history(
     services: ServiceContainer, _ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
-    limit = _opt_int(args, "limit") or 12
+    limit = _opt_int(args, "limit", low=1) or 12
     return ToolDispatchOutcome(
         data={"scorecards": services.retro.get_scorecard_history(limit=max(1, min(limit, 52)))}
     )
@@ -411,11 +430,12 @@ async def _h_list_slots(
 async def _h_build_cart(
     services: ServiceContainer, ctx: McpCallContext, args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
-    raw_horizon = _opt_int(args, "horizon_days")
+    raw_horizon = _opt_int(args, "horizon_days", low=1)
     horizon = max(1, min(raw_horizon, 21)) if raw_horizon is not None else None
     data = await services.cart.build_proposal(
         cycle_anchor_on=_opt_date(args, "cycle_anchor_on"),
         horizon_days=horizon,
+        delivery_on=_opt_date(args, "target_delivery_on"),
         dry_run=_opt_bool(args, "dry_run", True),
         actor="mcp",
         scope=ctx.scope,
@@ -436,7 +456,7 @@ async def _h_edit_dinner(
     raw_rating = _opt_str(args, "rating")
     rating: DinnerRating | None = None
     if raw_rating is not None:
-        if raw_rating not in ("liked", "ok", "disliked"):
+        if raw_rating not in ("again", "fine", "never"):
             raise ServiceError("mcp.invalid_argument", f"Invalid dinner rating: {raw_rating}")
         rating = cast(DinnerRating, raw_rating)
     raw_sid = _opt_int(args, "ingredient_sku_id")
@@ -484,12 +504,16 @@ async def _h_save_own_dinner(
     raw_ings = args.get("ingredients")
     if not isinstance(raw_ings, Sequence) or isinstance(raw_ings, (str, bytes)):
         raise ServiceError("mcp.invalid_argument", "ingredients must be a list of objects")
-    ings = [item for item in raw_ings if isinstance(item, Mapping)]
+    ings: list[Mapping[str, object]] = []
+    for item in raw_ings:
+        if not isinstance(item, Mapping):
+            raise ServiceError("mcp.invalid_argument", "each ingredient must be an object")
+        ings.append(item)
     data = await services.meals.save_own_dinner(
         title=_req_str(args, "title"),
         ingredients=ings,
-        base_portions=_opt_float(args, "base_portions") or 4.0,
-        prep_minutes=_opt_int(args, "prep_minutes"),
+        base_portions=_opt_float(args, "base_portions", above=0) or 4.0,
+        prep_minutes=_opt_int(args, "prep_minutes", low=0),
         steps=_opt_str_list(args, "steps"),
         tips=_opt_str_list(args, "tips"),
         kinds=_opt_str_list(args, "kinds"),
@@ -510,7 +534,7 @@ async def _h_save_recipe_text(
     data = await services.meals.save_recipe_text(
         recipe_id=_req_str(args, "recipe_id"),
         body=raw_body,
-        portions=_opt_float(args, "portions"),
+        portions=_opt_float(args, "portions", above=0),
         model=_opt_str(args, "model"),
         actor="mcp",
         scope=ctx.scope,
@@ -552,8 +576,8 @@ async def _h_record_household_rule(
             severity=cast(Literal["hard", "soft"], raw_sev),
             eu14_code=eu14_val,
             allow_may_contain=_opt_bool(args, "allow_may_contain", False),
-            max_per_week=_opt_int(args, "max_per_week"),
-            weekday=_opt_int(args, "weekday"),
+            max_per_week=_opt_int(args, "max_per_week", low=0),
+            weekday=_opt_int(args, "weekday", low=0, high=6),
             reason=_opt_str(args, "reason"),
             close=_opt_bool(args, "close", False),
             authority=ctx.authority,
@@ -561,6 +585,9 @@ async def _h_record_household_rule(
             scope=ctx.scope,
             idempotency_key=ctx.idempotency_key,
         )
+        if raw_sev == "hard" and not data.get("closed"):
+            data["dinners_affected"] = services.meals.clear_blocked_dinners()
+            data.update(await services.cart.drop_blocked_products(authority=ctx.authority))
     elif statement_type == "policy":
         raw_pol = _req_str(args, "policy")
         if raw_pol not in ("human_managed", "weekly_cap", "slow_staple", "keep_on_hand"):
@@ -575,11 +602,16 @@ async def _h_record_household_rule(
             sku_id=SkuId(raw_sid) if raw_sid is not None else None,
             concept_pattern=_opt_str(args, "concept_pattern"),
             group_key=_opt_str(args, "group_key"),
-            max_units_per_week_milli=_opt_int(args, "max_units_per_week_milli"),
-            min_units_per_week_milli=_opt_int(args, "min_units_per_week_milli"),
-            weeks_per_unit=_opt_float(args, "weeks_per_unit"),
-            keep_units_milli=_opt_int(args, "floor_units_milli")
-            or _opt_int(args, "keep_units_milli"),
+            max_units_per_week_milli=_opt_int(args, "max_units_per_week_milli", low=0),
+            min_units_per_week_milli=_opt_int(args, "min_units_per_week_milli", low=0),
+            weeks_per_unit=_opt_float(args, "weeks_per_unit", above=0),
+            keep_units_milli=_opt_int(
+                args,
+                "floor_units_milli"
+                if args.get("floor_units_milli") is not None
+                else "keep_units_milli",
+                low=0,
+            ),
             reason=_opt_str(args, "reason"),
             remove=_opt_bool(args, "close", False) or _opt_bool(args, "remove", False),
             actor="mcp",
@@ -596,12 +628,12 @@ async def _h_record_household_rule(
         )
     elif statement_type == "absence":
         raw_occ = _opt_str(args, "occasion") or _opt_str(args, "kind") or "away"
-        if raw_occ not in ("away", "covered"):
+        if raw_occ not in ("away", "covered", "normal"):
             raise ServiceError("mcp.invalid_argument", f"Invalid absence occasion: {raw_occ}")
         data = await services.presence.set_absence(
             start_on=_req_date(args, "start_on"),
             end_on=_req_date(args, "end_on"),
-            kind=cast(Literal["away", "covered"], raw_occ),
+            kind=cast(Literal["away", "covered", "normal"], raw_occ),
             actor="mcp",
             scope=ctx.scope,
             idempotency_key=ctx.idempotency_key,
@@ -621,7 +653,7 @@ async def _h_record_household_rule(
         data = await services.presence.mark_event(
             slot_date=_req_date(args, "slot_date"),
             occasion=cast(Occasion, raw_ev_occ),
-            dinner_needed=_opt_bool(args, "dinner_needed", True),
+            dinner_needed=_opt_nullable_bool(args, "dinner_needed"),
             adults_home=_opt_int(args, "adults_home"),
             kids_home=_opt_int(args, "kids_home"),
             max_prep_minutes=_opt_int(args, "max_prep_minutes"),
@@ -644,6 +676,8 @@ async def _h_record_household_rule(
         data = await services.presence.mark_event(
             slot_date=_req_date(args, "slot_date"),
             occasion=occ_map[raw_cls],
+            adults_home=_opt_int(args, "adults_home"),
+            kids_home=_opt_int(args, "kids_home"),
             max_prep_minutes=_opt_int(args, "max_prep_minutes"),
             calendar_uid=_req_str(args, "calendar_uid"),
             actor="mcp",
@@ -730,7 +764,7 @@ async def _h_sync_cart(
         if (
             target_delivery_on is not None
             and isinstance(synced_cycle, str)
-            and target_delivery_on.isoformat() != synced_cycle
+            and not is_delivery_for_cycle(target_delivery_on, date.fromisoformat(synced_cycle))
         ):
             raise ServiceError(
                 "slots.date_mismatch",
@@ -745,6 +779,11 @@ async def _h_sync_cart(
             scope=ctx.scope,
         )
         data["slot"] = slot_res
+        arrives, cycle_id = slot_res.get("delivery_on"), data.get("cycle_id")
+        if isinstance(arrives, str) and isinstance(cycle_id, str):
+            data["dinners_missed_by_slot"] = services.cart.dinners_missed_by_delivery(
+                cycle_id, date.fromisoformat(arrives)
+            )
     return ToolDispatchOutcome(data=data)
 
 
@@ -756,8 +795,8 @@ async def _h_get_pantry_context(
         raise ServiceError("mcp.invalid_argument", f"Invalid storage filter: {raw_storage}")
     data = services.inventory.get_pantry_context(
         storage=cast(StorageFilter, raw_storage),
-        max_items=_opt_int(args, "max_items") or 120,
-        max_bytes=_opt_int(args, "max_bytes") or 24_000,
+        max_items=_opt_int(args, "max_items", low=1) or 120,
+        max_bytes=_opt_int(args, "max_bytes", low=1) or 24_000,
     )
     return ToolDispatchOutcome(data=data)
 
@@ -823,7 +862,7 @@ async def _h_update_pantry(
             strict_revision=_opt_bool(args, "strict_revision", False),
             observed_at=obs_dt,
             zone=zone_val,
-            ttl_hours=_opt_int(args, "ttl_hours") or 24,
+            ttl_hours=_opt_int(args, "ttl_hours", low=1, high=24 * 14) or 24,
             origin=cast(Literal["photo", "question", "manual"], raw_origin),
             exclude_concepts=_opt_str_list(args, "exclude_concepts"),
             actor="mcp",
@@ -872,7 +911,9 @@ async def _h_ask_human(
         question_text=_req_str(args, "question_text"),
         subject=_opt_str(args, "subject"),
         options=_opt_str_list(args, "options"),
-        expected_value_minor=_opt_int(args, "expected_value_minor") or 2500,
+        expected_value_minor=(
+            2500 if (value := _opt_int(args, "expected_value_minor", low=0)) is None else value
+        ),
         actor="mcp",
         scope=ctx.scope,
         idempotency_key=ctx.idempotency_key,
@@ -897,7 +938,7 @@ async def _h_mark_event(
     data = await services.presence.mark_event(
         slot_date=_req_date(args, "slot_date"),
         occasion=cast(Occasion, raw_occ),
-        dinner_needed=_opt_bool(args, "dinner_needed", True),
+        dinner_needed=_opt_nullable_bool(args, "dinner_needed"),
         adults_home=_opt_int(args, "adults_home"),
         kids_home=_opt_int(args, "kids_home"),
         max_prep_minutes=_opt_int(args, "max_prep_minutes"),
@@ -971,7 +1012,9 @@ async def _h_propose_retro_question(
     data = await services.retro.propose_retro_question(
         question_text=_req_str(args, "question_text"),
         subject=_opt_str(args, "subject"),
-        expected_value_minor=_opt_int(args, "expected_value_minor") or 2500,
+        expected_value_minor=(
+            2500 if (value := _opt_int(args, "expected_value_minor", low=0)) is None else value
+        ),
         options=_opt_str_list(args, "options"),
         actor="mcp",
         scope=ctx.scope,
@@ -1084,7 +1127,12 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="build_cart",
         description=(
             "Run the deterministic cart composer for the active cycle (dry_run=True default) "
-            "and persist a cart proposal with totals, reasons, and warnings."
+            "and persist a cart proposal with totals, reasons, and warnings. Leave out "
+            "cycle_anchor_on and horizon_days to shop for the planned cycle. Tell the household "
+            "about dinners_without_ingredients: nothing was bought for those. dinners_not_needed "
+            "are evenings nobody eats at home, and cycle_skipped means nothing is needed at all. "
+            "An explicit horizon_days also buys what is planned under later cycles in those days. "
+            "Only a proposal built with dry_run=false can be synced."
         ),
         mutating=True,
         ceiling_guarded=False,
@@ -1094,6 +1142,14 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
             "properties": {
                 "cycle_anchor_on": {"type": "string", "format": "date"},
                 "horizon_days": {"type": "integer", "minimum": 1, "maximum": 21},
+                "target_delivery_on": {
+                    "type": "string",
+                    "format": "date",
+                    "description": (
+                        "Leaves out dinners before this delivery. Automation then aims for that "
+                        "day until a slot is picked."
+                    ),
+                },
                 "dry_run": {"type": "boolean", "default": True},
                 "idempotency_key": _IDEMPOTENCY_PROP,
             },
@@ -1120,7 +1176,12 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="edit_dinner",
         description=(
             "Swap, skip, adjust portions/ingredients, or rate a dinner. "
-            "Applies explicit sku_id precedence and echoes canonical SKU and pack details."
+            "Applies explicit sku_id precedence and echoes canonical SKU and pack details. "
+            "An ingredient choice applies to that evening only, and is bought in addition when "
+            "the recipe has nothing like it. Choosing a recipe for an evening marked away or out "
+            "means somebody is home after all (presence_reopened). "
+            "The rating 'never' also clears coming evenings the planner gave that recipe; "
+            "still_planned_dates are the household's own picks, so ask about those."
         ),
         mutating=True,
         ceiling_guarded=True,
@@ -1135,7 +1196,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
                     "enum": ["proposed", "accepted", "cooked", "skipped", "dropped"],
                 },
                 "portions": {"type": "number"},
-                "rating": {"type": "string", "enum": ["liked", "ok", "disliked"]},
+                "rating": {"type": "string", "enum": ["again", "fine", "never"]},
                 "ingredient_sku_id": {"type": "integer"},
                 "ingredient_query": {"type": "string"},
                 "idempotency_key": _IDEMPOTENCY_PROP,
@@ -1242,6 +1303,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="get_dinners",
         description=(
             "Show the upcoming cycle dinner schedule or a single evening's recipe details. "
+            "Without days it shows the whole cycle. "
             "Optionally attaches an HTML week or recipe card."
         ),
         mutating=False,
@@ -1252,7 +1314,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
             "properties": {
                 "cycle_anchor_on": {"type": "string", "format": "date"},
                 "plan_date": {"type": "string", "format": "date"},
-                "days": {"type": "integer", "minimum": 1, "maximum": 14},
+                "days": {"type": "integer", "minimum": 1, "maximum": 21},
                 "include_html": {"type": "boolean", "default": False},
             },
         },
@@ -1327,7 +1389,8 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="get_situation",
         description=(
-            "Authoritative household snapshot: cycle anchor, open questions, inbox items, "
+            "Authoritative household snapshot: cycle (anchor, length, whether it is ordered or "
+            "skipped because nobody eats at home), open questions, inbox items, "
             "unclassified calendar events, unshown lessons, and poll health."
         ),
         mutating=False,
@@ -1363,7 +1426,11 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="mark_event",
-        description="Record a single-day presence occasion and headcount adjustment.",
+        description=(
+            "Record a presence occasion and headcount for one day. Use occasion normal with "
+            "adults_home and kids_home when only some of the household is home. With calendar_uid "
+            "it classifies that calendar event, and applies to every day the event covers."
+        ),
         mutating=True,
         ceiling_guarded=False,
         scopes=frozenset({"mcp_plan", "mcp_full"}),
@@ -1386,7 +1453,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
                 "dinner_needed": {"type": "boolean"},
                 "adults_home": {"type": "integer", "minimum": 0},
                 "kids_home": {"type": "integer", "minimum": 0},
-                "max_prep_minutes": {"type": "integer", "minimum": 5},
+                "max_prep_minutes": {"type": "integer", "minimum": 0},
                 "calendar_uid": {"type": "string"},
                 "idempotency_key": _IDEMPOTENCY_PROP,
             },
@@ -1414,7 +1481,9 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="plan_dinners",
         description=(
             "Plan dinners for a cycle without overwriting household-chosen or skipped dates, "
-            "refusing recipes blocked by hard allergen rules."
+            "refusing recipes blocked by hard allergen rules. cycle_anchor_on is the delivery "
+            "day that brings the food; dinners before it come back as earlier_cycle_dates and "
+            "belong to an earlier cart."
         ),
         mutating=True,
         ceiling_guarded=False,
@@ -1484,7 +1553,13 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         description=(
             "Route a typed household statement into rules (add/tighten only; never weaken hard "
             "rules over MCP), policies, substitutions, absences, events, calendar classifications, "
-            "order schedule overrides, facts, or capability gaps."
+            "order schedule overrides, facts, or capability gaps. An absence is away (the "
+            "household uses nothing), covered (others cook, staples still run down) or normal "
+            "(takes an absence back). An event or calendar statement may carry adults_home, "
+            "kids_home, max_prep_minutes and dinner_needed. After a new hard rule, "
+            "dinners_affected lists what was dropped and which own picks are still planned, "
+            "cart_removed what left the cart, and cart_still_blocked and open_order_blocked what "
+            "the household has to take out itself: tell them."
         ),
         mutating=True,
         ceiling_guarded=False,
@@ -1576,8 +1651,34 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
-                "ingredients": {"type": "array", "items": {"type": "object"}},
-                "base_portions": {"type": "number"},
+                "ingredients": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "sku_id": {"type": "integer"},
+                            "name": {"type": "string"},
+                            "quantity": {
+                                "type": "number",
+                                "description": "For the whole dinner, not per portion.",
+                            },
+                            "unit": {
+                                "type": "string",
+                                "description": (
+                                    "pack (default), stk, g, kg, ml, cl, dl, l, ss or ts."
+                                ),
+                            },
+                            "is_basic": {
+                                "type": "boolean",
+                                "description": "Always at home, never bought for this dinner.",
+                            },
+                        },
+                    },
+                },
+                "base_portions": {
+                    "type": "number",
+                    "description": "How many the quantities are for. Default 4.",
+                },
                 "prep_minutes": {"type": "integer"},
                 "steps": {"type": "array", "items": {"type": "string"}},
                 "tips": {"type": "array", "items": {"type": "string"}},
@@ -1649,7 +1750,8 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="set_cart_item",
         description=(
             "Add, update absolute quantity_milli, or remove (quantity_milli=0) a SKU in the "
-            "live cart via apply_cart with ceiling and allergen enforcement."
+            "live cart via apply_cart with ceiling and allergen enforcement. The amount is kept "
+            "when the cart is rebuilt, until it is set again or the order is placed."
         ),
         mutating=True,
         ceiling_guarded=True,
@@ -1681,7 +1783,10 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
         name="sync_cart",
         description=(
             "Apply the latest fresh proposal_id to the live cart via apply_cart, respecting "
-            "human edits, hard allergen rules, and spending ceilings."
+            "human edits, hard allergen rules, and spending ceilings. blocked_mass_empty means "
+            "the household emptied the cart: ask before filling it again. When "
+            "dinners_missed_by_slot is not empty the cart does not fit the reserved delivery: "
+            "run build_cart with that target_delivery_on and sync again."
         ),
         mutating=True,
         ceiling_guarded=True,
@@ -1750,7 +1855,7 @@ _RAW_TOOLS: tuple[ToolSpec, ...] = (
                 "strict_revision": {"type": "boolean", "default": False},
                 "observed_at": {"type": "string"},
                 "zone": {"type": "string", "enum": ["fridge", "freezer", "pantry", "mixed"]},
-                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 72, "default": 24},
+                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 336, "default": 24},
                 "exclude_concepts": {"type": "array", "items": {"type": "string"}},
                 "items": {
                     "type": "array",

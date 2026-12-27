@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -15,23 +15,41 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from skafferi.clock import format_utc, parse_utc
 from skafferi.config.home import is_file_decommissioned
+from skafferi.identity.cart_contract import CartGatewayError
 from skafferi.identity.ids import SkuId
 from skafferi.identity.reason import Reason
 from skafferi.identity.taxonomy import Storage
 from skafferi.meals.freshness import evenings_it_keeps
 from skafferi.meals.models import MealSkuInfo, RecipeIngredient, RecipeRecord
 from skafferi.notify.models import NotificationCategory
+from skafferi.presence import PresenceCalendar
 from skafferi.providers.errors import ProviderError
 from skafferi.services.container import ServiceContainer
+from skafferi.services.cycles import (
+    CycleWindow,
+    MainOrder,
+    holds_the_dinners,
+    is_dinner_wanted,
+    list_not_in_order,
+    list_weekly_orders,
+    load_presence_calendar,
+)
+from skafferi.services.delivery import resolve_delivery_target
 from skafferi.services.guards import ServiceError
 from skafferi.services.ingestion import upsert_provider_purchase
 from skafferi.services.stock_check import pick_slot_cutoff_from_cached
-from skafferi.store.cart_repo import get_latest_applied_write_ledger, get_skus_by_ids
+from skafferi.store.cart_repo import (
+    SqliteCartSyncStore,
+    get_skus_by_ids,
+)
 from skafferi.store.domain_repo import (
+    StoredDinnerPlanRow,
     StoredInboxItem,
+    StoredRecipe,
     get_active_schedule_override,
     get_dinner_plan_with_recipe,
     list_active_settings,
+    list_dinner_plan_range,
     list_open_inbox_items,
 )
 from skafferi.store.ops import prune_expired_idempotency
@@ -86,9 +104,11 @@ def is_installation_decommissioned(services: ServiceContainer) -> bool:
         return True
 
 
-def _resolve_open_order_cutoff(services: ServiceContainer) -> datetime | None:
+def _resolve_open_order_cutoff(
+    services: ServiceContainer, orders: Sequence[Mapping[str, object]] | None = None
+) -> datetime | None:
     now = services.clock.now()
-    open_orders = services.cart.show_open_order()
+    open_orders = services.cart.show_open_order() if orders is None else orders
     earliest: datetime | None = None
     for order in open_orders:
         raw_cut = order.get("cutoff_at")
@@ -217,14 +237,38 @@ def _run_daily_backup(services: ServiceContainer, *, on: date, keep_days: int = 
     return str(dest)
 
 
-def _find_tomorrow_thaw_item(services: ServiceContainer, *, tomorrow: date) -> str | None:
+def _wanted_dinner(
+    services: ServiceContainer, day: date, *, now: datetime
+) -> tuple[StoredDinnerPlanRow, StoredRecipe] | None:
+    """The dinner somebody will actually cook at home on `day`, if any."""
+    joined = get_dinner_plan_with_recipe(services.db, services.guards.household_id, day)
+    if joined is None or joined[1] is None:
+        return None
+    calendar = load_presence_calendar(
+        services.db,
+        household_id=services.guards.household_id,
+        start_on=day,
+        end_on=day,
+        now=now,
+    )
+    row, recipe = joined[0], joined[1]
+    if row.chosen_by != "household" and services.meals.has_no_food(row, recipe):
+        return None
+    blocked = services.meals.clear_blocked_dinners(dry_run=True)
+    if day.isoformat() in {*blocked["still_planned_dates"], *blocked["dropped_dates"]}:
+        # Planned before a new allergy rule: never tell anyone to cook it.
+        return None
+    return (row, recipe) if is_dinner_wanted(row, calendar) else None
+
+
+def _find_tomorrow_thaw_item(
+    services: ServiceContainer, *, tomorrow: date, now: datetime
+) -> str | None:
     """Return the frozen main ingredient name for tomorrow's planned dinner, if any."""
-    joined = get_dinner_plan_with_recipe(services.db, services.guards.household_id, tomorrow)
-    if joined is None:
+    wanted = _wanted_dinner(services, tomorrow, now=now)
+    if wanted is None:
         return None
-    entry, rec = joined
-    if entry.recipe_id is None or entry.status in ("skipped", "dropped", "cooked") or rec is None:
-        return None
+    _entry, rec = wanted
     ings: list[RecipeIngredient] = []
     sids: list[SkuId] = []
     for raw_ing in rec.ingredients:
@@ -267,6 +311,18 @@ def _find_tomorrow_thaw_item(services: ServiceContainer, *, tomorrow: date) -> s
         ingredients=tuple(ings),
     )
     _keeps, main_sku = evenings_it_keeps(recipe_model, meal_skus)
+    if main_sku is None:
+        # Frozen fish or meat is often filed under frozen goods only.
+        main_sku = next(
+            (
+                sku
+                for ing in ings
+                if not ing.is_basic
+                and (sku := meal_skus.get(ing.sku_id)) is not None
+                and sku.storage is Storage.FROZEN
+            ),
+            None,
+        )
     if main_sku is not None and main_sku.storage is Storage.FROZEN:
         return main_sku.name
     return None
@@ -702,6 +758,461 @@ async def _run_poll_tick(services: ServiceContainer, *, dry_run: bool) -> dict[s
     }
 
 
+async def _send_deadline_reminder(
+    services: ServiceContainer, *, cutoff_at: datetime | None, now: datetime, on: date
+) -> None:
+    cutoff_str = (
+        services.locale.format_local_time(cutoff_at, services.timezone)
+        if cutoff_at is not None
+        else ""
+    )
+    await services.notify_gate.emit_and_dispatch(
+        item_id=f"deadline_1h:{on.isoformat()}",
+        fingerprint=f"deadline_1h:{cutoff_at.isoformat() if cutoff_at else on}",
+        level="warning",
+        kind="deadline",
+        category=NotificationCategory.DEADLINE,
+        title=services.locale.card_label("notify_deadline_1h_title"),
+        body=services.locale.card_label("notify_deadline_1h_body", time=cutoff_str),
+        now=now,
+        urgency="time_sensitive",
+        next_cutoff_at=cutoff_at,
+    )
+
+
+# Fewer lines than this in the store cart is somebody's wish or two, not the week's shop.
+_FILLED_LINES: Final = 5
+
+
+def _is_cart_filled(
+    services: ServiceContainer, cycle: CycleWindow, calendar: PresenceCalendar, *, now: datetime
+) -> bool:
+    """Does the store cart hold a shop already, and not just a few things somebody asked for?"""
+    record = load_poll_record(
+        services.db, services.guards.household_id, f"cart:{services.config.provider.store}"
+    )
+    if record is None:
+        return False
+    try:
+        detail = json.loads(record.detail_json)
+    except ValueError:
+        return False
+    lines = detail.get("lines") if isinstance(detail, dict) else None
+    if not isinstance(lines, list) or len(lines) < _FILLED_LINES:
+        return False
+    return holds_the_dinners(
+        services.db,
+        household_id=services.guards.household_id,
+        store_key=services.config.provider.store,
+        cycle=cycle,
+        calendar=calendar,
+        in_cart=frozenset(
+            sku_id
+            for ln in lines
+            if isinstance(ln, dict) and isinstance(sku_id := ln.get("sku_id"), int)
+        ),
+        now=now,
+    )
+
+
+async def _empty_skipped_cart(
+    services: ServiceContainer, cycle: CycleWindow, *, now: datetime
+) -> bool:
+    """Nobody will be home after all: take back what was put in the cart for these days."""
+    hh_id, store_key = services.guards.household_id, services.config.provider.store
+    carts = SqliteCartSyncStore(services.db)
+    if (
+        services.provider is None
+        or services.provider.cart is None
+        or not carts.read_standing_baseline(hh_id, store_key, cycle.cycle_id)
+        or not services.cart.is_cart_outdated(cycle.cycle_id)
+    ):
+        return False
+    try:
+        proposal = await services.cart.build_proposal(
+            cycle_anchor_on=cycle.anchor_on,
+            horizon_days=cycle.horizon_days,
+            dry_run=False,
+            actor="scheduler",
+        )
+        result = await services.cart.sync_proposal(
+            proposal_id=int(str(proposal["proposal_id"])), authority="automated", actor="scheduler"
+        )
+    except (ServiceError, ProviderError, TransportError) as exc:
+        _LOGGER.warning("Could not empty the cart of a skipped week: %s", exc)
+        return False
+    return result.get("status") == "applied"
+
+
+async def _report_unbought_dinners(
+    services: ServiceContainer, order: MainOrder, *, cutoff_at: datetime | None, now: datetime
+) -> None:
+    """Dinners planned after paying can still be added until the order locks."""
+    hh_id = services.guards.household_id
+    missing = list_not_in_order(
+        services.db,
+        order,
+        household_id=hh_id,
+        store_key=services.config.provider.store,
+        now=now,
+    )
+    if not missing or cutoff_at is None:
+        return
+    calendar = load_presence_calendar(
+        services.db,
+        household_id=hh_id,
+        start_on=missing[0][0].plan_date,
+        end_on=missing[-1][0].plan_date,
+        now=now,
+    )
+    days = [row.plan_date for row, _rec in missing if is_dinner_wanted(row, calendar)]
+    if not days:
+        return
+    await services.notify_gate.emit_and_dispatch(
+        item_id=f"unbought:{order.purchase_id}",
+        fingerprint=f"unbought:{order.purchase_id}:{','.join(d.isoformat() for d in days)}",
+        level="warning",
+        kind="deadline",
+        category=NotificationCategory.DEADLINE,
+        title=services.locale.card_label("notify_unbought_title"),
+        body=services.locale.card_label(
+            "notify_unbought_body",
+            days=", ".join(services.locale.format_date(d) for d in days),
+            time=services.locale.format_local_time(cutoff_at, services.timezone),
+        ),
+        now=now,
+        urgency="time_sensitive",
+        next_cutoff_at=cutoff_at,
+    )
+
+
+async def _report_blocked_orders(services: ServiceContainer, *, now: datetime) -> None:
+    """A new allergy rule may forbid something that is already paid for."""
+    by_order: dict[str, list[str]] = {}
+    for line in services.cart.blocked_in_open_orders():
+        by_order.setdefault(str(line["purchase_id"]), []).append(str(line["name"]))
+    for purchase_id, names in by_order.items():
+        await services.notify_gate.emit_and_dispatch(
+            item_id=f"blocked_order:{purchase_id}",
+            fingerprint=f"blocked_order:{purchase_id}:{','.join(sorted(names))}",
+            level="error",
+            kind="deadline",
+            category=NotificationCategory.DEADLINE,
+            title=services.locale.card_label("notify_blocked_title"),
+            body=services.locale.card_label("notify_blocked_body", items=", ".join(sorted(names))),
+            now=now,
+            urgency="time_sensitive",
+        )
+
+
+async def _report_missed_dinners(
+    services: ServiceContainer, missed: list[date], *, delivery_on: date, now: datetime
+) -> None:
+    """The delivery moved past dinners the cart was made for, so their food was taken out."""
+    days = ",".join(d.isoformat() for d in missed)
+    await services.notify_gate.emit_and_dispatch(
+        item_id=f"missed_dinner:{days}",
+        fingerprint=f"missed_dinner:{days}",
+        level="warning",
+        kind="deadline",
+        category=NotificationCategory.DEADLINE,
+        title=services.locale.card_label("notify_missed_title"),
+        body=services.locale.card_label(
+            "notify_missed_body",
+            date=services.locale.format_date(delivery_on),
+            days=", ".join(services.locale.format_date(d) for d in missed),
+        ),
+        now=now,
+        urgency="time_sensitive",
+    )
+
+
+_UNSURE_PRODUCTS: Final[str] = "allergen.novel_unknown_ask"
+
+
+async def _run_deadline_guard(services: ServiceContainer, *, dry_run: bool) -> dict[str, object]:
+    """Before a cutoff the household should not miss: fill gaps, keep the slot, remind."""
+    now = services.clock.now()
+    on = now.astimezone(services.timezone).date()
+    hh_id = services.guards.household_id
+    store_key = services.config.provider.store
+    plan_rec = load_poll_record(services.db, hh_id, "plan_owed")
+    sync_rec = load_poll_record(services.db, hh_id, "sync_owed")
+    plan_owed = plan_rec is not None and not plan_rec.ok
+    sync_owed = sync_rec is not None and not sync_rec.ok
+    override = get_active_schedule_override(services.db, hh_id, on=on)
+    # An order whose delivery day has passed is done, even before the store says so.
+    open_order_cutoff = _resolve_open_order_cutoff(services)
+    target = resolve_delivery_target(
+        services.db, household_id=hh_id, store_key=store_key, on=on, now=now
+    )
+    # One that comes after the days to shop for now does not help with them.
+    order_before = (
+        target.cycle.end_on
+        if target.cutoff_at is not None and target.cycle.planned and not target.cycle.ordered
+        else date.max
+    )
+    weekly = {
+        o.purchase_id: o
+        for o in list_weekly_orders(services.db, household_id=hh_id, store_key=store_key, since=on)
+    }
+    # Neither does milk and bread for tonight.
+    open_orders = [
+        order
+        for order in services.cart.show_open_order()
+        if order["purchase_id"] in weekly
+        and (
+            order.get("occurred_on") is None
+            or on.isoformat() <= str(order["occurred_on"]) < order_before.isoformat()
+        )
+    ]
+    has_open_order = bool(open_orders)
+    next_cutoff = (
+        _resolve_open_order_cutoff(services, open_orders) if has_open_order else target.cutoff_at
+    )
+
+    def _is_within(cutoff: datetime | None, hours: int) -> bool:
+        return cutoff is not None and timedelta(0) < (cutoff - now) <= timedelta(hours=hours)
+
+    within_one_hour = _is_within(next_cutoff, 1)
+
+    if override is not None and override.is_automation_deferred(on):
+        if _is_within(open_order_cutoff, 1) and not dry_run:
+            await _send_deadline_reminder(services, cutoff_at=open_order_cutoff, now=now, on=on)
+            return {
+                "job": "deadline_guard",
+                "acted": True,
+                "reason": "open_order_reminder_only_deferred",
+                "fallback": None,
+                "proposal_id": None,
+                "sync": None,
+                "slot": None,
+            }
+        return {
+            "job": "deadline_guard",
+            "acted": False,
+            "reason": "deferred_by_schedule_override",
+            "target_delivery_on": override.target_delivery_on.isoformat(),
+            "hold_automation_until": (
+                override.hold_automation_until.isoformat()
+                if override.hold_automation_until is not None
+                else None
+            ),
+        }
+
+    if not dry_run:
+        await _report_blocked_orders(services, now=now)
+
+    cycle = target.cycle
+    failure: str | None = None
+    missed: list[date] = []
+    limits = services.guards.snapshot_limits(now=now)
+
+    if target.skipped and not has_open_order:
+        is_emptied = (
+            not dry_run and limits.enabled and await _empty_skipped_cart(services, cycle, now=now)
+        )
+        return {"job": "deadline_guard", "acted": is_emptied, "reason": "cycle_skipped"}
+
+    if has_open_order and _is_within(next_cutoff, 4) and not dry_run:
+        for open_order in open_orders:
+            await _report_unbought_dinners(
+                services,
+                weekly[int(str(open_order["purchase_id"]))],
+                cutoff_at=next_cutoff,
+                now=now,
+            )
+
+    # Auto-derive owed plan/sync within 4h of cutoff only when NO open order exists.
+    if (
+        _is_within(next_cutoff, 4)
+        and not has_open_order
+        and limits.enabled
+        and limits.max_cart_amount is not None
+    ):
+        blocked = services.meals.clear_blocked_dinners(dry_run=dry_run)
+        if blocked["still_planned_dates"]:
+            failure = "meals.allergen_blocked"
+        first_day = max(cycle.anchor_on, target.delivery_on or on, on)
+        last_day = max(first_day, cycle.end_on - timedelta(days=1))
+        calendar = load_presence_calendar(
+            services.db, household_id=hh_id, start_on=first_day, end_on=last_day, now=now
+        )
+        has_dinners = any(
+            row.status == "cooked" or is_dinner_wanted(row, calendar)
+            for row in list_dinner_plan_range(services.db, hh_id, first_day, last_day)
+        )
+        if not has_dinners:
+            plan_owed = True
+        # A cancelled order leaves an empty cart behind even though it was written once.
+        carts = SqliteCartSyncStore(services.db)
+        is_composed = carts.is_composed(hh_id, store_key, cycle.cycle_id)
+        is_lost = carts.has_cancelled_order(hh_id, store_key, cycle.cycle_id)
+        if is_composed and target.delivery_on is not None:
+            missed = [
+                date.fromisoformat(d)
+                for d in services.cart.dinners_missed_by_delivery(
+                    cycle.cycle_id, target.delivery_on
+                )
+            ]
+        is_outdated = is_composed and (
+            bool(missed) or services.cart.is_cart_outdated(cycle.cycle_id)
+        )
+        missed = [d for d in missed if target.delivery_on is not None and d < target.delivery_on]
+        is_for_other_days = (
+            carts.previous_unordered_cycle(hh_id, store_key, cycle.cycle_id) is not None
+        )
+        is_missing = not is_composed and not _is_cart_filled(services, cycle, calendar, now=now)
+        is_incomplete = carts.is_incomplete(hh_id, store_key, cycle.cycle_id)
+        if is_lost or is_outdated or is_missing or is_for_other_days or is_incomplete:
+            sync_owed = True
+
+    if not plan_owed and not sync_owed and not within_one_hour and failure is None:
+        return {"job": "deadline_guard", "acted": False, "reason": "nothing_owed"}
+    if dry_run:
+        return {
+            "job": "deadline_guard",
+            "acted": False,
+            "reason": "dry_run",
+            "plan_owed": plan_owed,
+            "sync_owed": sync_owed,
+            "within_one_hour": within_one_hour,
+        }
+
+    fallback_res: dict[str, object] | None = None
+    prop_id: int | None = None
+    sync_res: dict[str, object] | None = None
+    slot_res: dict[str, object] | None = None
+
+    if plan_owed and not has_open_order:
+        try:
+            fallback_res = await services.meals.run_deterministic_fallback_plan(
+                cycle_anchor_on=cycle.anchor_on,
+                horizon_days=cycle.horizon_days,
+                delivery_on=target.delivery_on,
+                actor="scheduler",
+            )
+            save_poll_state(
+                services.db,
+                household_id=hh_id,
+                task_key="plan_owed",
+                ok=True,
+                now=now,
+                state=PollTaskState(phase=PollingPhase.DEADLINE_APPROACHING),
+            )
+        except (ServiceError, ProviderError, TransportError) as exc:
+            _LOGGER.warning("Fallback dinner plan failed: %s", exc)
+            failure = getattr(exc, "code", type(exc).__name__)
+    if (plan_owed or sync_owed) and not has_open_order:
+        try:
+            prop_res = await services.cart.build_proposal(
+                cycle_anchor_on=cycle.anchor_on,
+                horizon_days=cycle.horizon_days,
+                delivery_on=target.delivery_on,
+                dry_run=False,
+                actor="scheduler",
+            )
+            warnings = prop_res.get("warnings")
+            if (
+                not prop_res.get("lines")
+                and isinstance(warnings, list)
+                and _UNSURE_PRODUCTS in warnings
+            ):
+                # A new allergy can leave nothing that is known to be safe.
+                failure = _UNSURE_PRODUCTS
+            raw_pid = prop_res.get("proposal_id")
+            sync_applied = False
+            if isinstance(raw_pid, int):
+                prop_id = raw_pid
+                if services.provider is not None and services.provider.cart is not None:
+                    sync_res = await services.cart.sync_proposal(
+                        proposal_id=prop_id,
+                        authority="automated",
+                        dry_run=False,
+                        actor="scheduler",
+                    )
+                    sync_applied = sync_res.get("status") == "applied"
+                    if not sync_applied:
+                        failure = str(sync_res.get("status"))
+                else:
+                    sync_applied = True
+            if sync_applied:
+                if missed and target.delivery_on is not None:
+                    await _report_missed_dinners(
+                        services, missed, delivery_on=target.delivery_on, now=now
+                    )
+                if sync_owed:
+                    save_poll_state(
+                        services.db,
+                        household_id=hh_id,
+                        task_key="sync_owed",
+                        ok=True,
+                        now=now,
+                        state=PollTaskState(phase=PollingPhase.DEADLINE_APPROACHING),
+                    )
+                if prop_res.get("lines"):
+                    await services.notify_gate.emit_and_dispatch(
+                        # Once per round, not every day the cart follows the calendar.
+                        item_id=f"deadline_fallback:{cycle.cycle_id}",
+                        fingerprint=f"deadline_fallback:{cycle.cycle_id}",
+                        level="warning",
+                        kind="deadline",
+                        category=NotificationCategory.DEADLINE,
+                        title=services.locale.card_label("notify_fallback_title"),
+                        body=services.locale.card_label("notify_fallback_body"),
+                        now=now,
+                        urgency="time_sensitive",
+                        next_cutoff_at=next_cutoff,
+                    )
+        except (ServiceError, CartGatewayError, ProviderError, TransportError) as exc:
+            _LOGGER.warning("Fallback cart build/sync failed: %s", exc)
+            failure = getattr(exc, "code", type(exc).__name__)
+
+    if within_one_hour:
+        if (
+            not has_open_order
+            and services.provider is not None
+            and services.provider.slots is not None
+        ):
+            try:
+                slot_res = await services.cart.reserve_slot(
+                    target_delivery_on=target.delivery_on, authority="automated", actor="scheduler"
+                )
+            except (ServiceError, ProviderError, TransportError) as exc:
+                _LOGGER.warning("Slot reservation failed: %s", exc)
+                slot_res = {
+                    "reserved": False,
+                    "error_code": getattr(exc, "code", type(exc).__name__),
+                }
+                failure = failure or str(slot_res["error_code"])
+        await _send_deadline_reminder(services, cutoff_at=next_cutoff, now=now, on=on)
+
+    if failure is not None:
+        # The household believes the cart takes care of itself, so say so when it did not.
+        await services.notify_gate.emit_and_dispatch(
+            item_id=f"deadline_failed:{on.isoformat()}",
+            fingerprint=f"deadline_failed:{on.isoformat()}:{failure}",
+            level="error",
+            kind="deadline",
+            category=NotificationCategory.DEADLINE,
+            title=services.locale.card_label("notify_fallback_failed_title"),
+            body=services.locale.card_label("notify_fallback_failed_body"),
+            now=now,
+            urgency="time_sensitive",
+            next_cutoff_at=next_cutoff,
+        )
+
+    return {
+        "job": "deadline_guard",
+        "acted": True,
+        "fallback": fallback_res,
+        "proposal_id": prop_id,
+        "sync": sync_res,
+        "slot": slot_res,
+        "failure": failure,
+    }
+
+
 async def run_job_once(
     services: ServiceContainer,
     job_name: str,
@@ -723,219 +1234,7 @@ async def run_job_once(
         return await _run_poll_tick(services, dry_run=dry_run)
 
     if job_name == "deadline_guard":
-        plan_rec = load_poll_record(services.db, hh_id, "plan_owed")
-        sync_rec = load_poll_record(services.db, hh_id, "sync_owed")
-        plan_owed = plan_rec is not None and not plan_rec.ok
-        sync_owed = sync_rec is not None and not sync_rec.ok
-        override = get_active_schedule_override(services.db, hh_id, on=on)
-        is_deferred = override is not None and override.is_automation_deferred(on)
-        has_open_order = bool(services.cart.show_open_order())
-        open_order_cutoff = _resolve_open_order_cutoff(services)
-        next_cutoff = _resolve_next_cutoff(services)
-        within_one_hour = next_cutoff is not None and timedelta(0) < (
-            next_cutoff - now
-        ) <= timedelta(hours=1)
-        within_fallback_window = next_cutoff is not None and timedelta(0) < (
-            next_cutoff - now
-        ) <= timedelta(hours=4)
-        open_order_within_1h = open_order_cutoff is not None and timedelta(0) < (
-            open_order_cutoff - now
-        ) <= timedelta(hours=1)
-
-        cycle_anchor = override.target_delivery_on if override is not None else on
-        cycle_id = cycle_anchor.isoformat()
-        limits = services.guards.snapshot_limits(now=now)
-
-        # Auto-derive owed plan/sync within 4h of cutoff only when NO open order exists.
-        if (
-            within_fallback_window
-            and not is_deferred
-            and not has_open_order
-            and limits.enabled
-            and limits.max_cart_amount is not None
-        ):
-            dinners_info = services.meals.show_dinners(cycle_anchor_on=cycle_anchor, days=7)
-            dinners_list = dinners_info.get("dinners")
-            has_dinners = isinstance(dinners_list, list) and len(dinners_list) > 0
-            if not has_dinners:
-                plan_owed = True
-            has_write = (
-                get_latest_applied_write_ledger(
-                    services.db, hh_id, services.config.provider.store, cycle_id
-                )
-                is not None
-            )
-            cart_rec = load_poll_record(
-                services.db, hh_id, f"cart:{services.config.provider.store}"
-            )
-            cart_non_empty = False
-            if cart_rec is not None:
-                try:
-                    cdetail = json.loads(cart_rec.detail_json)
-                    cart_non_empty = (
-                        isinstance(cdetail, dict) and int(str(cdetail.get("line_count", 0))) > 0
-                    )
-                except ValueError:
-                    cart_non_empty = False
-            if not has_write and not cart_non_empty:
-                sync_owed = True
-
-        if not plan_owed and not sync_owed and not within_one_hour:
-            return {"job": "deadline_guard", "acted": False, "reason": "nothing_owed"}
-        if is_deferred and override is not None:
-            if open_order_within_1h and not dry_run:
-                cutoff_str = (
-                    services.locale.format_local_time(open_order_cutoff, services.timezone)
-                    if open_order_cutoff is not None
-                    else ""
-                )
-                await services.notify_gate.emit_and_dispatch(
-                    item_id=f"deadline_1h:{on.isoformat()}",
-                    fingerprint=(
-                        f"deadline_1h:{open_order_cutoff.isoformat() if open_order_cutoff else on}"
-                    ),
-                    level="warning",
-                    kind="deadline",
-                    category=NotificationCategory.DEADLINE,
-                    title=services.locale.card_label("notify_deadline_1h_title"),
-                    body=services.locale.card_label("notify_deadline_1h_body", time=cutoff_str),
-                    now=now,
-                    urgency="time_sensitive",
-                    next_cutoff_at=open_order_cutoff,
-                )
-                return {
-                    "job": "deadline_guard",
-                    "acted": True,
-                    "reason": "open_order_reminder_only_deferred",
-                    "fallback": None,
-                    "proposal_id": None,
-                    "sync": None,
-                    "slot": None,
-                }
-            return {
-                "job": "deadline_guard",
-                "acted": False,
-                "reason": "deferred_by_schedule_override",
-                "target_delivery_on": override.target_delivery_on.isoformat(),
-                "hold_automation_until": (
-                    override.hold_automation_until.isoformat()
-                    if override.hold_automation_until is not None
-                    else None
-                ),
-            }
-        if dry_run:
-            return {
-                "job": "deadline_guard",
-                "acted": False,
-                "reason": "dry_run",
-                "plan_owed": plan_owed,
-                "sync_owed": sync_owed,
-                "within_one_hour": within_one_hour,
-            }
-
-        fallback_res: dict[str, object] | None = None
-        prop_id: int | None = None
-        sync_res: dict[str, object] | None = None
-        slot_res: dict[str, object] | None = None
-        eff_horizon = (
-            override.horizon_days
-            if override is not None and override.horizon_days is not None
-            else 7
-        )
-
-        if plan_owed and not has_open_order:
-            try:
-                fallback_res = await services.meals.run_deterministic_fallback_plan(
-                    cycle_anchor_on=cycle_anchor, horizon_days=eff_horizon, actor="scheduler"
-                )
-                save_poll_state(
-                    services.db,
-                    household_id=hh_id,
-                    task_key="plan_owed",
-                    ok=True,
-                    now=now,
-                    state=PollTaskState(phase=PollingPhase.DEADLINE_APPROACHING),
-                )
-            except (ServiceError, ProviderError, TransportError) as exc:
-                _LOGGER.warning("Fallback dinner plan failed: %s", exc)
-        if (plan_owed or sync_owed) and not has_open_order:
-            try:
-                prop_res = await services.cart.build_proposal(
-                    cycle_anchor_on=cycle_anchor,
-                    horizon_days=eff_horizon,
-                    dry_run=False,
-                    actor="scheduler",
-                )
-                raw_pid = prop_res.get("proposal_id")
-                sync_applied = False
-                if isinstance(raw_pid, int):
-                    prop_id = raw_pid
-                    if services.provider is not None and services.provider.cart is not None:
-                        sync_res = await services.cart.sync_proposal(
-                            proposal_id=prop_id,
-                            authority="automated",
-                            dry_run=False,
-                            actor="scheduler",
-                        )
-                        sync_applied = sync_res.get("status") == "applied"
-                    else:
-                        sync_applied = True
-                if sync_applied:
-                    if sync_owed:
-                        save_poll_state(
-                            services.db,
-                            household_id=hh_id,
-                            task_key="sync_owed",
-                            ok=True,
-                            now=now,
-                            state=PollTaskState(phase=PollingPhase.DEADLINE_APPROACHING),
-                        )
-                    await services.notify_gate.emit_and_dispatch(
-                        item_id=f"deadline_fallback:{on.isoformat()}",
-                        fingerprint=f"deadline_fallback:{on.isoformat()}:{prop_id}",
-                        level="warning",
-                        kind="deadline",
-                        category=NotificationCategory.DEADLINE,
-                        title=services.locale.card_label("notify_fallback_title"),
-                        body=services.locale.card_label("notify_fallback_body"),
-                        now=now,
-                        urgency="time_sensitive",
-                        next_cutoff_at=next_cutoff,
-                    )
-            except (ServiceError, ProviderError, TransportError) as exc:
-                _LOGGER.warning("Fallback cart build/sync failed: %s", exc)
-
-        if within_one_hour:
-            if services.provider is not None and services.provider.slots is not None:
-                slot_res = await services.cart.reserve_slot(
-                    authority="automated", actor="scheduler"
-                )
-            cutoff_str = (
-                services.locale.format_local_time(next_cutoff, services.timezone)
-                if next_cutoff is not None
-                else ""
-            )
-            await services.notify_gate.emit_and_dispatch(
-                item_id=f"deadline_1h:{on.isoformat()}",
-                fingerprint=f"deadline_1h:{next_cutoff.isoformat() if next_cutoff else on}",
-                level="warning",
-                kind="deadline",
-                category=NotificationCategory.DEADLINE,
-                title=services.locale.card_label("notify_deadline_1h_title"),
-                body=services.locale.card_label("notify_deadline_1h_body", time=cutoff_str),
-                now=now,
-                urgency="time_sensitive",
-                next_cutoff_at=next_cutoff,
-            )
-
-        return {
-            "job": "deadline_guard",
-            "acted": True,
-            "fallback": fallback_res,
-            "proposal_id": prop_id,
-            "sync": sync_res,
-            "slot": slot_res,
-        }
+        return await _run_deadline_guard(services, dry_run=dry_run)
 
     if job_name == "reconcile":
         if dry_run:
@@ -971,7 +1270,7 @@ async def run_job_once(
     if job_name == "cookbook":
         if dry_run:
             return {"job": "cookbook", "dry_run": True}
-        res = await services.meals.sync_dinner_pages(cycle_anchor_on=on, actor="scheduler")
+        res = await services.meals.sync_dinner_pages(actor="scheduler")
         return {"job": "cookbook", "result": res}
 
     if job_name == "inbox_dispatch":
@@ -1001,31 +1300,34 @@ async def run_job_once(
         return {"job": "inbox_dispatch", "dispatched": dispatched, "pending": len(pending_items)}
 
     if job_name == "dinner_and_thaw":
-        yesterday = on - timedelta(days=1)
         if not dry_run:
-            await services.meals.record_cooking_event(plan_date=yesterday, actor="scheduler")
-        tonight = services.meals.show_dinners(cycle_anchor_on=on, days=1)
-        dinners = tonight.get("dinners")
+            # Catch up on evenings the job missed while the machine was off.
+            for row in list_dinner_plan_range(
+                services.db, hh_id, on - timedelta(days=7), on - timedelta(days=1)
+            ):
+                if row.recipe_id is not None and row.status in ("proposed", "accepted"):
+                    await services.meals.record_cooking_event(
+                        plan_date=row.plan_date, actor="scheduler"
+                    )
+        tonight = _wanted_dinner(services, on, now=now)
         notified = False
-        if isinstance(dinners, list) and dinners and not dry_run:
-            first = dinners[0]
-            if isinstance(first, dict) and first.get("title"):
-                title = str(first["title"])
-                outcome = await services.notify_gate.emit_and_dispatch(
-                    item_id=f"dinner:{on.isoformat()}",
-                    fingerprint=f"dinner:{on.isoformat()}:{title}",
-                    level="info",
-                    kind="dinner",
-                    category=NotificationCategory.DINNER,
-                    title=services.locale.card_label("notify_dinner_title"),
-                    body=title,
-                    now=now,
-                    urgency="normal",
-                )
-                notified = outcome.pushed
+        if tonight is not None and not dry_run:
+            title = tonight[1].title
+            outcome = await services.notify_gate.emit_and_dispatch(
+                item_id=f"dinner:{on.isoformat()}",
+                fingerprint=f"dinner:{on.isoformat()}:{title}",
+                level="info",
+                kind="dinner",
+                category=NotificationCategory.DINNER,
+                title=services.locale.card_label("notify_dinner_title"),
+                body=title,
+                now=now,
+                urgency="normal",
+            )
+            notified = outcome.pushed
         thaw_notified = False
         tomorrow = on + timedelta(days=1)
-        thaw_ingredient = _find_tomorrow_thaw_item(services, tomorrow=tomorrow)
+        thaw_ingredient = _find_tomorrow_thaw_item(services, tomorrow=tomorrow, now=now)
         if thaw_ingredient is not None and not dry_run:
             thaw_outcome = await services.notify_gate.emit_and_dispatch(
                 item_id=f"thaw:{tomorrow.isoformat()}",

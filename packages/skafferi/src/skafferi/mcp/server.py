@@ -4,6 +4,8 @@
 
 import asyncio
 import json
+import logging
+import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
@@ -31,6 +33,8 @@ from skafferi.store.ops import (
     record_action_log,
     store_mcp_idempotency,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class McpRateLimitedError(Exception):
@@ -334,6 +338,13 @@ class McpRuntime:
             return self._error_result(
                 code=exc.code,
                 message=str(exc),
+                member_labels=member_labels,
+            )
+        except sqlite3.IntegrityError as exc:
+            _LOGGER.warning("Tool %s was refused by the database: %s", tool_name, exc)
+            return self._error_result(
+                code="mcp.invalid_argument",
+                message="A value is out of range or refers to something that does not exist",
                 member_labels=member_labels,
             )
         except Exception as exc:

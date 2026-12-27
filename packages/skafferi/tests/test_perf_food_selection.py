@@ -404,7 +404,8 @@ async def test_food_selection_hot_paths_avoid_n_plus_one_and_return_rich_cards(
 
         # 7. get_situation: stays lean with no duplicate decommission check.
         q_sit, _ = await _call_and_count("get_situation", {})
-        assert q_sit <= 9, f"get_situation regressed to {q_sit} SQL queries"
+        # The active cycle and its presence are a fixed number of reads.
+        assert q_sit <= 16, f"get_situation regressed to {q_sit} SQL queries"
 
 
 def test_scrub_unicode_casefold_pair_redacts_both_raw_and_html() -> None:

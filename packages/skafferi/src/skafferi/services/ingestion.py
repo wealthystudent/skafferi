@@ -19,6 +19,7 @@ from skafferi.providers.context import ProviderHandle
 from skafferi.providers.models import ProviderPurchaseDetail, ProviderPurchaseSummary
 from skafferi.providers.protocols import Enricher
 from skafferi.providers.receipts import ReceiptFormat, parse_receipt_bundle
+from skafferi.services.cycles import stamp_special_event_orders
 from skafferi.store.cart_repo import get_sku_by_ref, upsert_sku_record
 from skafferi.store.db import Database
 from skafferi.store.domain_repo import get_recipe, upsert_household_setting, upsert_recipe
@@ -540,6 +541,10 @@ def upsert_provider_purchase(
                     (purchase_id, str(household_id), rid, rtitle, rprov),
                 )
 
+    if occurred_on is not None:
+        stamp_special_event_orders(
+            db, household_id=household_id, start_on=occurred_on, end_on=occurred_on, now=now
+        )
     return purchase_id, changed
 
 

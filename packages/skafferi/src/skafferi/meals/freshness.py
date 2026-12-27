@@ -73,6 +73,7 @@ def arrange_freshness(
     *,
     cycle_anchor_on: date,
     pinned_weekdays: frozenset[int] = frozenset(),
+    max_prep_by_date: Mapping[date, int] | None = None,
 ) -> tuple[tuple[DinnerPlanEntry, ...], tuple[ThawReminder, ...]]:
     """Reorder movable dinners so perishables land within shelf life; emit thaw reminders."""
     items = sorted(entries, key=lambda e: e.plan_date)
@@ -86,6 +87,11 @@ def arrange_freshness(
             return None
         keeps, _ = evenings_it_keeps(rec, skus)
         return keeps
+
+    def _fits_evening(entry: DinnerPlanEntry, day: date) -> bool:
+        limit = max_prep_by_date.get(day) if max_prep_by_date is not None else None
+        rec = recipes.get(entry.recipe_id) if entry.recipe_id is not None else None
+        return limit is None or rec is None or rec.prep_minutes is None or rec.prep_minutes <= limit
 
     # Sort movable assignments by keeps ASC so fish lands first.
     ordered_by_keeps = sorted(
@@ -114,6 +120,10 @@ def arrange_freshness(
             cand_entry = slots[cand_idx]
             cand_age = (cand_entry.plan_date - cycle_anchor_on).days
             if cand_age > keeps:
+                continue
+            if not _fits_evening(entry, cand_entry.plan_date) or not _fits_evening(
+                cand_entry, entry.plan_date
+            ):
                 continue
             cand_keeps = _keeps_of(cand_entry)
             if (cand_keeps is None or age <= cand_keeps) and (
