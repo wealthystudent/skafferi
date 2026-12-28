@@ -33,7 +33,7 @@ from skafferi.identity.ids import SkuId
 from skafferi.identity.money import Money
 from skafferi.identity.reason import Reason
 
-_MAX_COMPOSE_DROP_PASSES = 3
+_MAX_COMPOSE_DROP_PASSES = 4
 
 
 def _line_minor(unit_price_minor: int, quantity_milli: int) -> int:
@@ -202,12 +202,18 @@ async def apply_cart(
     # Step 5 & 6: Own-additions-only deltas + fresh complete projected validation
     live_by_key: dict[tuple[SkuId, str], int] = {}
     live_currency_by_key: dict[tuple[SkuId, str], str] = {}
-    live_price_by_sku: dict[SkuId, int | None] = {}
+    live_price_by_key: dict[tuple[SkuId, str], int | None] = {}
     for ln in live.lines:
         key = (ln.sku_id, ln.group_ref)
         live_by_key[key] = live_by_key.get(key, 0) + ln.quantity_milli
         live_currency_by_key[key] = ln.currency
-        live_price_by_sku[ln.sku_id] = ln.unit_price_minor
+        if key not in live_price_by_key:
+            live_price_by_key[key] = ln.unit_price_minor
+        elif ln.unit_price_minor is None or live_price_by_key[key] is None:
+            # Fail closed if any fragment of this (sku_id, group_ref) lacks a live price.
+            live_price_by_key[key] = None
+        else:
+            live_price_by_key[key] = ln.unit_price_minor
 
     desired_lines = list(plan.desired_lines)
     if ledger_match_milli is not None:
@@ -243,6 +249,7 @@ async def apply_cart(
     projected_total: Money | None = None
     blockers: list[CartBlocker] = []
     block_status: ApplyCartStatus | None = None
+    cached_quotes: dict[SkuId, tuple[bool | None, Money | None]] = {}
 
     for _attempt in range(max_passes):
         active_plan = CartWritePlan(
@@ -277,9 +284,33 @@ async def apply_cart(
         )
         check_sku_ids = sorted(set(active_sku_ids) | set(delta_sku_ids) | set(owned_sku_ids))
 
-        fresh_quotes = await ctx.gateway.check_availability_and_prices(
-            plan.store_key, check_sku_ids
+        # Fetch live catalog quotes for changed SKUs, agent-owned SKUs (to refresh safety/GTIN
+        # metadata before hard-rule evaluation), and any active line lacking a live cart price.
+        # Unchanged, already-priced household lines reuse their live cart price from read_live_cart.
+        agent_owned_skus = {
+            sku_id
+            for key, qty in target_ownership.items()
+            if qty > 0 and key not in detection.theirs_keys
+            for sku_id in (key[0],)
+        }
+        unpriced_active_skus = {
+            sku_id
+            for (sku_id, grp), qty in proj_by_key.items()
+            if qty > 0
+            and (
+                live_price_by_key.get((sku_id, grp)) is None
+                or live_currency_by_key.get((sku_id, grp), live.currency) != live.currency
+            )
+        }
+        quote_sku_ids = sorted(
+            (set(delta_sku_ids) | agent_owned_skus | unpriced_active_skus) - set(cached_quotes)
         )
+        if quote_sku_ids:
+            new_quotes = await ctx.gateway.check_availability_and_prices(
+                plan.store_key, quote_sku_ids
+            )
+            cached_quotes.update(new_quotes)
+        fresh_quotes = cached_quotes
         hard_evals = ctx.store.evaluate_hard_rules(plan.household_id, check_sku_ids, ctx.now)
 
         has_increase_or_add = any(d.delta_milli > 0 for d in deltas)
@@ -377,16 +408,18 @@ async def apply_cart(
                 ceiling = ctx.limits.max_cart_amount
                 subtotal_minor = 0
                 quote_failed = False
+                resolved_unit_minor: dict[tuple[SkuId, str], int] = {}
                 for (sku_id, grp), qty in sorted(proj_by_key.items()):
                     if qty <= 0:
                         continue
                     _avail, fresh_price = fresh_quotes.get(sku_id, (None, None))
                     unit_price: Money | None
+                    live_key_price = live_price_by_key.get((sku_id, grp))
                     if fresh_price is not None:
                         unit_price = fresh_price
-                    elif live_price_by_sku.get(sku_id) is not None:
+                    elif live_key_price is not None:
                         unit_price = Money(
-                            live_price_by_sku[sku_id] or 0,
+                            live_key_price,
                             live_currency_by_key.get((sku_id, grp), live.currency),
                         )
                     else:
@@ -409,6 +442,7 @@ async def apply_cart(
                         pass_status = pass_status or "blocked_ceiling"
                         quote_failed = True
                         continue
+                    resolved_unit_minor[(sku_id, grp)] = unit_price.amount_minor
                     subtotal_minor += _line_minor(unit_price.amount_minor, qty)
 
                 if drop_keys and _attempt < max_passes - 1:
@@ -424,6 +458,47 @@ async def apply_cart(
                         subtotal_minor + live.delivery_fee_minor, ceiling.currency
                     )
                     if projected_total > ceiling:
+                        if plan.source == "compose" and _attempt < max_passes - 1:
+                            # Trim lowest-priority unlocked agent lines to fit the ceiling.
+                            trimmable: list[
+                                tuple[float, int, int, str, tuple[SkuId, str], int]
+                            ] = []
+                            for dl in desired_lines:
+                                dl_key = (dl.sku_id, dl.from_recipe_id or dl.from_list_ref or "")
+                                if dl.locked or dl_key in detection.theirs_keys:
+                                    continue
+                                qty = proj_by_key.get(dl_key, 0)
+                                u_minor = resolved_unit_minor.get(dl_key)
+                                if qty <= 0 or u_minor is None:
+                                    continue
+                                line_cost = _line_minor(u_minor, qty)
+                                if line_cost > 0:
+                                    trimmable.append(
+                                        (
+                                            dl.score,
+                                            -u_minor,
+                                            int(dl.sku_id),
+                                            dl_key[1],
+                                            dl_key,
+                                            line_cost,
+                                        )
+                                    )
+                            trimmable.sort()
+                            excess = projected_total.amount_minor - ceiling.amount_minor
+                            ceiling_drops: set[tuple[SkuId, str]] = set()
+                            for _, _, _, _, dl_key, line_cost in trimmable:
+                                if excess <= 0:
+                                    break
+                                ceiling_drops.add(dl_key)
+                                excess -= line_cost
+                            if ceiling_drops and excess <= 0:
+                                desired_lines = [
+                                    dl
+                                    for dl in desired_lines
+                                    if (dl.sku_id, dl.from_recipe_id or dl.from_list_ref or "")
+                                    not in ceiling_drops
+                                ]
+                                continue
                         reason = Reason(
                             "cart_sync.ceiling_exceeded",
                             {"total": projected_total, "ceiling": ceiling},
@@ -437,14 +512,15 @@ async def apply_cart(
         elif live.delivery_fee_minor is not None:
             subtotal_minor = 0
             all_priced = True
-            for (sku_id, _grp), qty in sorted(proj_by_key.items()):
+            for (sku_id, grp), qty in sorted(proj_by_key.items()):
                 if qty <= 0:
                     continue
                 _avail, fresh_price = fresh_quotes.get(sku_id, (None, None))
+                live_key_price = live_price_by_key.get((sku_id, grp))
                 if fresh_price is not None and fresh_price.currency == live.currency:
                     subtotal_minor += _line_minor(fresh_price.amount_minor, qty)
-                elif live_price_by_sku.get(sku_id) is not None:
-                    subtotal_minor += _line_minor(live_price_by_sku[sku_id] or 0, qty)
+                elif live_key_price is not None:
+                    subtotal_minor += _line_minor(live_key_price, qty)
                 else:
                     all_priced = False
                     break

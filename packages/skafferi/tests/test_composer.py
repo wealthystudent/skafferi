@@ -510,3 +510,112 @@ def test_composer_unknown_sku_hard_exclude_and_dinner_merge_preservation() -> No
     assert by_sku[SkuId(1)].quantity_milli == 2000
     assert by_sku[SkuId(1)].layer == "dinner"
     assert by_sku[SkuId(1)].from_recipe_id == "own:taco"
+
+
+def test_human_cart_deduplicates_other_skus_of_same_concept() -> None:
+    skus = {
+        SkuId(1): _sku(1, "Prior Egg", "egg", 5000),
+        SkuId(2): _sku(2, "Kolonihagen Egg", "egg", 7650),
+        SkuId(3): _sku(3, "Tine Melk", "melk", 2500),
+    }
+    prop = compose_basket(
+        ComposeInputs(
+            household_id=_HH,
+            store_key=_ODA,
+            cycle_id="c8",
+            delivery_on=_D0,
+            next_on=_D1,
+            now=_T0,
+            currency="NOK",
+            calendar=_cal(),
+            skus=skus,
+            sku_store_refs={SkuId(1): "1", SkuId(2): "2", SkuId(3): "3"},
+            staple_estimates=(_est(1, 0.9, 1000), _est(3, 0.9, 1000)),
+            dinner_needs=(),
+            offers={
+                SkuId(1): _offer(1, 5000),
+                SkuId(2): _offer(2, 7650),
+                SkuId(3): _offer(3, 2500),
+            },
+            human_edits=(HumanEditSnapshot(SkuId(2), "added", None, 1000),),
+        )
+    )
+    by_sku = {ln.sku_id: ln for ln in prop.lines}
+    # Household-added organic eggs (SKU 2) cover the "egg" concept, so SKU 1 is not double-planned.
+    assert SkuId(2) in by_sku
+    assert SkuId(1) not in by_sku
+    # Unrelated concept ("melk") is still planned normally.
+    assert SkuId(3) in by_sku
+
+    # Partial coverage: household added 1 egg carton, planner needed 2 -> 1 remaining planned.
+    prop_partial = compose_basket(
+        ComposeInputs(
+            household_id=_HH,
+            store_key=_ODA,
+            cycle_id="c9",
+            delivery_on=_D0,
+            next_on=_D1,
+            now=_T0,
+            currency="NOK",
+            calendar=_cal(),
+            skus=skus,
+            sku_store_refs={SkuId(1): "1", SkuId(2): "2", SkuId(3): "3"},
+            staple_estimates=(_est(1, 0.9, 2000),),
+            dinner_needs=(),
+            offers={SkuId(1): _offer(1, 5000), SkuId(2): _offer(2, 7650)},
+            human_edits=(HumanEditSnapshot(SkuId(2), "added", None, 1000),),
+        )
+    )
+    by_sku_partial = {ln.sku_id: ln for ln in prop_partial.lines}
+    assert by_sku_partial[SkuId(2)].quantity_milli == 1000
+    assert by_sku_partial[SkuId(1)].quantity_milli == 1000
+
+    # Pack-size awareness: a household 6-pack must NOT erase a planned 12-pack,
+    # whereas two 6-packs DO cover one 12-pack.
+    sized_skus = {
+        SkuId(1): _sku(
+            1, "Prior Egg 12pk", "egg", 5000, qty=Quantity(Dimension.COUNT, 12_000, "pk")
+        ),
+        SkuId(2): _sku(
+            2, "Kolonihagen Egg 6pk", "egg", 4000, qty=Quantity(Dimension.COUNT, 6_000, "pk")
+        ),
+    }
+    prop_small = compose_basket(
+        ComposeInputs(
+            household_id=_HH,
+            store_key=_ODA,
+            cycle_id="c10",
+            delivery_on=_D0,
+            next_on=_D1,
+            now=_T0,
+            currency="NOK",
+            calendar=_cal(),
+            skus=sized_skus,
+            sku_store_refs={SkuId(1): "1", SkuId(2): "2"},
+            staple_estimates=(_est(1, 0.9, 1000),),
+            dinner_needs=(),
+            offers={SkuId(1): _offer(1, 5000), SkuId(2): _offer(2, 4000)},
+            human_edits=(HumanEditSnapshot(SkuId(2), "added", None, 1000),),
+        )
+    )
+    assert SkuId(1) in {ln.sku_id for ln in prop_small.lines}
+
+    prop_two_small = compose_basket(
+        ComposeInputs(
+            household_id=_HH,
+            store_key=_ODA,
+            cycle_id="c11",
+            delivery_on=_D0,
+            next_on=_D1,
+            now=_T0,
+            currency="NOK",
+            calendar=_cal(),
+            skus=sized_skus,
+            sku_store_refs={SkuId(1): "1", SkuId(2): "2"},
+            staple_estimates=(_est(1, 0.9, 1000),),
+            dinner_needs=(),
+            offers={SkuId(1): _offer(1, 5000), SkuId(2): _offer(2, 4000)},
+            human_edits=(HumanEditSnapshot(SkuId(2), "added", None, 2000),),
+        )
+    )
+    assert SkuId(1) not in {ln.sku_id for ln in prop_two_small.lines}

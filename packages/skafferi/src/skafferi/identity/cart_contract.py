@@ -50,6 +50,7 @@ class DesiredCartLine:
     from_recipe_id: str | None = None
     from_list_ref: str | None = None
     unit_price_minor: int | None = None
+    score: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,7 @@ from skafferi.cart_sync.budget_watch import (
 from skafferi.cart_sync.diff import CYCLE_ENDED_SHARE
 from skafferi.cart_sync.ports import AmendOrderRequest, ApplyCartContext
 from skafferi.clock import format_utc, parse_utc
+from skafferi.composer.budget import line_total_minor
 from skafferi.composer.models import (
     CartProposal,
     HumanEditSnapshot,
@@ -1006,6 +1007,7 @@ class CartService:
             "partial_failure",
         ):
             return
+        primary_code = res.blockers[0].code if res.blockers else f"cart_sync.{res.status}"
         fp = hashlib.sha256(f"{res.status}:{[b.code for b in res.blockers]}".encode()).hexdigest()[
             :24
         ]
@@ -1017,7 +1019,7 @@ class CartService:
             level="error" if res.status in ("blocked_auth", "partial_failure") else "warning",
             kind=res.status,
             notify_tag=f"skafferi-cart-{res.status.replace('_', '-')}",
-            error_code=f"cart_sync.{res.status}",
+            error_code=primary_code,
             now=now,
         )
 
@@ -2127,6 +2129,7 @@ class CartService:
                         locked=ln.locked,
                         reason=ln.reason,
                         unit_price_minor=ln.unit_price_minor,
+                        score=ln.score,
                     )
                 )
 
@@ -3279,8 +3282,9 @@ class CartService:
             if isinstance(raw_headroom, (int, float))
             else None
         )
-        total = Money(latest.total_minor if latest else 0, self._currency)
-        changes = tuple(
+        total_minor = latest.total_minor if latest else 0
+        lines_count = latest.item_count if latest else 0
+        changes: tuple[CartChangeView, ...] = tuple(
             CartChangeView(
                 label=ln.name_snapshot,
                 change=f"{ln.quantity_milli / 1000:g}",
@@ -3288,6 +3292,62 @@ class CartService:
             )
             for ln in (latest.lines[:12] if latest else ())
         )
+        updated_at = latest.created_at if latest else now
+
+        # When no proposal exists yet for this cycle, fall back to the cached live cart
+        # so the card reflects household-added items instead of showing 0 items / 0 kr.
+        if latest is None:
+            rec = load_poll_record(self._db, self.household_id, f"cart:{self._store_key}")
+            if rec is not None and rec.detail_json:
+                try:
+                    detail = json.loads(rec.detail_json)
+                except ValueError:
+                    detail = None
+                if isinstance(detail, dict):
+                    raw_lines = detail.get("lines")
+                    if isinstance(raw_lines, list) and raw_lines:
+                        cached_changes: list[CartChangeView] = []
+                        cached_total = 0
+                        cached_count = 0
+                        for raw_ln in raw_lines:
+                            if not isinstance(raw_ln, dict):
+                                continue
+                            qty_raw = raw_ln.get("quantity_milli")
+                            if not isinstance(qty_raw, int) or qty_raw <= 0:
+                                continue
+                            cached_count += 1
+                            price_raw = raw_ln.get("unit_price_minor")
+                            if isinstance(price_raw, int) and price_raw >= 0:
+                                cached_total += line_total_minor(price_raw, qty_raw)
+                            if len(cached_changes) < 12:
+                                raw_sid = raw_ln.get("sku_id")
+                                sku = (
+                                    get_sku_by_id(self._db, SkuId(raw_sid))
+                                    if isinstance(raw_sid, int)
+                                    else None
+                                )
+                                label = (
+                                    sku.name
+                                    if sku is not None
+                                    else str(raw_ln.get("name") or raw_ln.get("store_ref") or "")
+                                )
+                                cached_changes.append(
+                                    CartChangeView(
+                                        label=label,
+                                        change=f"{qty_raw / 1000:g}",
+                                        why=Reason(
+                                            "cart_sync.human_edit_preserved",
+                                            {"quantity": f"{qty_raw / 1000:g}"},
+                                        ),
+                                    )
+                                )
+                        total_minor = cached_total
+                        lines_count = cached_count
+                        changes = tuple(cached_changes)
+                        if rec.last_ok_at is not None:
+                            updated_at = rec.last_ok_at
+
+        total = Money(total_minor, self._currency)
         # Strictly read-only: NEVER mutates shown_in_summary_at here (Spec 04 §5.1).
         unshown = list_unshown_lessons(self._db, self.household_id)
         lessons = tuple(
@@ -3298,9 +3358,9 @@ class CartService:
             total=total,
             budget=budget,
             headroom=headroom,
-            lines_count=latest.item_count if latest else 0,
+            lines_count=lines_count,
             changes=changes,
             auto_lessons=lessons,
             cycle_anchor_on=latest.cycle_anchor_on if latest else on,
-            updated_at=latest.created_at if latest else now,
+            updated_at=updated_at,
         )
