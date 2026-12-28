@@ -1085,6 +1085,21 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
 
     # Stage 12: Household cart subtraction (warn on allergen violation, never delete human lines)
     baseline = inputs.standing_baseline_milli or {}
+    human_edit_skus = {edit.sku_id for edit in inputs.human_edits}
+    # Credit by (concept_key, dimension | None) in physical milli-units (or sale-unit milli when
+    # both SKUs lack pack size metadata) so smaller packs never erase larger packs.
+    concept_cart_credit: dict[tuple[str, object], int] = defaultdict(int)
+
+    def _add_concept_credit(sku_obj: InventorySku | None, qty_milli: int) -> None:
+        if sku_obj is None or not sku_obj.concept_key or qty_milli <= 0:
+            return
+        if sku_obj.quantity is not None and sku_obj.quantity.amount_milli > 0:
+            phys = (qty_milli * sku_obj.quantity.amount_milli) // 1000
+            if phys > 0:
+                concept_cart_credit[(sku_obj.concept_key, sku_obj.quantity.dimension)] += phys
+        else:
+            concept_cart_credit[(sku_obj.concept_key, None)] += qty_milli
+
     household_cart_minor = 0
     for live_line in inputs.live_cart_lines:
         base_qty = baseline.get(live_line.sku_id, 0)
@@ -1092,22 +1107,28 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
         if human_qty <= 0:
             continue
         sku = skus.get(live_line.sku_id)
+        sku_allowed = True
         if sku is not None:
             hard_eval, _ = evaluate_sku_rules(sku, inputs.rules)
             if hard_eval.verdict is not AllergenVerdict.ALLOW and hard_eval.reason is not None:
                 human_allergen_warnings.append((live_line.sku_id, hard_eval.reason))
+                sku_allowed = False
         elif has_hard_exclude:
             human_allergen_warnings.append(
                 (live_line.sku_id, Reason("allergen.novel_unknown_ask", {"allergen": "unknown"}))
             )
+            sku_allowed = False
         unit_price = live_line.unit_price_minor
         if unit_price is None and live_line.sku_id in inputs.offers:
             off = inputs.offers[live_line.sku_id]
             unit_price = off.unit_price.amount_minor if off.unit_price is not None else None
         if unit_price is not None:
             household_cart_minor += line_total_minor(unit_price, human_qty)
+        excess_qty = human_qty
         if live_line.sku_id in merged:
             d = merged[live_line.sku_id]
+            consumed = min(d.quantity_milli, human_qty)
+            excess_qty = human_qty - consumed
             rem = d.quantity_milli - human_qty
             if rem <= 0:
                 del merged[live_line.sku_id]
@@ -1126,6 +1147,8 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
                     is_counted_min=d.is_counted_min,
                     dinner_recipe_ids=d.dinner_recipe_ids,
                 )
+        if sku_allowed and excess_qty > 0 and live_line.sku_id not in human_edit_skus:
+            _add_concept_credit(sku, excess_qty)
 
     # Stage 13: Human cart edits before budget solve (never overturn stage 11 hard allergen blocks)
     for edit in inputs.human_edits:
@@ -1153,6 +1176,7 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
                     human_allergen_warnings.append((edit.sku_id, hard_eval.reason))
                 continue
         existing = merged.get(edit.sku_id)
+        existing_qty = existing.quantity_milli if existing is not None else 0
         merged[edit.sku_id] = _Draft(
             sku_id=edit.sku_id,
             quantity_milli=edit.human_quantity_milli,
@@ -1166,6 +1190,63 @@ def compose_basket(inputs: ComposeInputs) -> CartProposal:
             score=math.inf,
             from_recipe_id=existing.from_recipe_id if existing is not None else None,
         )
+        leftover = edit.human_quantity_milli - existing_qty
+        if leftover > 0:
+            _add_concept_credit(sku, leftover)
+
+    # Deduct cross-SKU concept overlap from unlocked agent lines using comparable pack sizes.
+    if concept_cart_credit:
+        candidate_sids = sorted(
+            (
+                sid
+                for sid, d in merged.items()
+                if d.layer != "human" and not d.locked and sid in skus
+            ),
+            key=lambda sid: (merged[sid].score, int(sid)),
+        )
+        for sid in candidate_sids:
+            target_sku = skus[sid]
+            ck = target_sku.concept_key
+            if not ck:
+                continue
+            d = merged[sid]
+            if target_sku.quantity is not None and target_sku.quantity.amount_milli > 0:
+                credit_key: tuple[str, object] = (ck, target_sku.quantity.dimension)
+                credit_phys = concept_cart_credit.get(credit_key, 0)
+                if credit_phys <= 0:
+                    continue
+                pack_phys = target_sku.quantity.amount_milli
+                whole_packs = credit_phys // pack_phys
+                if whole_packs <= 0:
+                    continue
+                used_milli = min(d.quantity_milli, whole_packs * 1000)
+                used_phys = (used_milli * pack_phys) // 1000
+                concept_cart_credit[credit_key] = credit_phys - used_phys
+            else:
+                credit_key = (ck, None)
+                credit_milli = concept_cart_credit.get(credit_key, 0)
+                if credit_milli <= 0:
+                    continue
+                used_milli = min(d.quantity_milli, credit_milli)
+                concept_cart_credit[credit_key] = credit_milli - used_milli
+            rem = d.quantity_milli - used_milli
+            if rem <= 0:
+                del merged[sid]
+            else:
+                merged[sid] = _Draft(
+                    sku_id=d.sku_id,
+                    quantity_milli=rem,
+                    layer=d.layer,
+                    source=d.source,
+                    reason=d.reason,
+                    locked=d.locked,
+                    confidence=d.confidence,
+                    score=d.score,
+                    from_recipe_id=d.from_recipe_id,
+                    is_own_dinner=d.is_own_dinner,
+                    is_counted_min=d.is_counted_min,
+                    dinner_recipe_ids=d.dinner_recipe_ids,
+                )
 
     # Stage 14: Pricing and exact-Money headroom budget solver
     pre_budget_lines: list[ProposalLine] = []

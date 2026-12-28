@@ -335,10 +335,13 @@ def parse_cart(
             return
         totals_milli[ref] = totals_milli.get(ref, 0) + qty_milli
         name_by_ref.setdefault(ref, name)
-        if price is not None:
+        if ref not in price_by_ref:
             price_by_ref[ref] = price
+        elif price is None or price_by_ref[ref] is None:
+            # Fail closed: if any occurrence lacks a price, do not leak another line's price.
+            price_by_ref[ref] = None
         else:
-            price_by_ref.setdefault(ref, None)
+            price_by_ref[ref] = price
 
     for raw_item in _as_list(payload.get("items")):
         item = _as_dict(raw_item)

@@ -1552,3 +1552,36 @@ def test_new_year_rollover_and_cutoff_weekday_proximity() -> None:
         tz=_OSLO,
     )
     assert cutoff_abbr == datetime(2026, 11, 13, 19, 0, tzinfo=UTC)
+
+
+def test_parse_cart_fails_closed_when_loose_line_is_unpriced() -> None:
+    """An unpriced loose line must not inherit a price from a recipe group of the same SKU."""
+    from skafferi_oda.parsing import parse_cart
+
+    payload = {
+        "items": [
+            {
+                "quantity": 1,
+                "product": {"id": 500, "full_name": "Testvare", "gross_price": None},
+            }
+        ],
+        "groups": [
+            {
+                "group_type": "recipes",
+                "id": 77,
+                "items": [
+                    {
+                        "quantity": 1,
+                        "product": {"id": 500, "full_name": "Testvare", "gross_price": "20.00"},
+                    }
+                ],
+            }
+        ],
+    }
+    cart = parse_cart(payload, currency="NOK", fetched_at=datetime(2026, 12, 28, 20, 0, tzinfo=UTC))
+    by_ref = {ln.ref: ln for ln in cart.lines}
+    assert by_ref["500"].quantity_milli == 2000
+    assert by_ref["500"].unit_price is None
+    assert len(cart.groups) == 1
+    assert cart.groups[0].lines[0].unit_price is not None
+    assert cart.groups[0].lines[0].unit_price.amount_minor == 2000

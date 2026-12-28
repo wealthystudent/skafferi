@@ -1201,3 +1201,81 @@ async def test_schedule_override_ignores_wrong_day_selected_slot_and_settles_top
         settled = await services.retro.settle_due_deliveries()
         assert any(s.get("reason") == "top_up" and s.get("settled") is True for s in settled)
         assert not any(o["external_ref"] == "old-top-up-1" for o in services.cart.show_open_order())
+
+
+def test_cart_summary_cached_fallback_and_blocker_inbox_error_code(tmp_path: Path) -> None:
+    """Cart summary uses cached live cart without a proposal; inbox keeps exact blocker code."""
+    import json
+
+    from skafferi.clock import format_utc
+    from skafferi.identity.cart_contract import ApplyCartResult, CartBlocker
+    from skafferi.identity.reason import Reason
+    from skafferi.store.domain_repo import list_open_inbox_items
+    from skafferi.store.sql import SQL_POLL_STATE_UPSERT
+
+    now = datetime(2026, 12, 28, 20, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    home = _make_home(tmp_path, clock)
+    with open_services(home, mode="rw", clock=clock) as services:
+        store_key = str(services.cart._store_key)
+        now_iso = format_utc(now)
+        detail_json = json.dumps(
+            {
+                "lines": [
+                    {
+                        "sku_id": None,
+                        "store_ref": "12028",
+                        "name": "TINE Økologisk kefir",
+                        "quantity_milli": 1000,
+                        "unit_price_minor": 3190,
+                        "owner": "household",
+                    },
+                    {
+                        "sku_id": None,
+                        "store_ref": "211",
+                        "name": "Grandiosa pizza Original",
+                        "quantity_milli": 3000,
+                        "unit_price_minor": 2990,
+                        "owner": "household",
+                    },
+                ]
+            }
+        )
+        with services.db.transaction() as conn:
+            conn.execute(
+                SQL_POLL_STATE_UPSERT,
+                (
+                    str(services.guards.household_id),
+                    f"cart:{store_key}",
+                    1,
+                    now_iso,
+                    now_iso,
+                    12,
+                    None,
+                    detail_json,
+                ),
+            )
+        view = services.cart.build_cart_summary_view(cycle_id="2026-12-31")
+        assert view.lines_count == 2
+        assert view.total.amount_minor == 3190 + 3 * 2990
+        assert len(view.changes) == 2
+        assert view.changes[0].label == "TINE Økologisk kefir"
+
+        unpriced_res = ApplyCartResult(
+            status="blocked_ceiling",
+            applied_deltas=(),
+            projected_total=None,
+            human_lines_preserved=(),
+            blockers=(
+                CartBlocker(
+                    code="cart_sync.unpriced_line_fail_closed",
+                    reason=Reason("cart_sync.unpriced_line_fail_closed"),
+                ),
+            ),
+            baseline_updated=False,
+        )
+        services.cart._raise_blocker_inbox_if_needed(unpriced_res, now=now)
+        pending = list_open_inbox_items(services.db, services.guards.household_id)
+        blocker_items = [p for p in pending if p.item_id == "cart:blocked_ceiling"]
+        assert len(blocker_items) == 1
+        assert blocker_items[0].error_code == "cart_sync.unpriced_line_fail_closed"

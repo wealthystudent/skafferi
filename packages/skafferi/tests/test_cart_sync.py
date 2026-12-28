@@ -25,6 +25,7 @@ from skafferi.identity.cart_contract import (
     ApplyCartResult,
     CartGatewayError,
     CartWritePlan,
+    CartWriteSource,
     DesiredCartLine,
     LimitsSnapshot,
     LiveCartLine,
@@ -59,6 +60,7 @@ class _FakeGateway:
         self.drift_error = drift_error
         self.auth_error = auth_error
         self.calls: list[str] = []
+        self.quoted_sku_batches: list[list[SkuId]] = []
 
     async def read_live_cart(self, household_id: HouseholdId, store_key: StoreKey) -> LiveCartState:
         _ = (household_id, store_key)
@@ -74,6 +76,7 @@ class _FakeGateway:
     ) -> Mapping[SkuId, tuple[bool | None, Money | None]]:
         _ = store_key
         self.calls.append("check_quotes")
+        self.quoted_sku_batches.append(list(sku_ids))
         return {sid: self.quotes.get(sid, (True, Money(5000, "NOK"))) for sid in sku_ids}
 
     async def apply_deltas(
@@ -244,12 +247,13 @@ def _plan(
     *,
     dry_run: bool = False,
     idem: str | None = None,
+    source: CartWriteSource = "compose",
 ) -> CartWritePlan:
     return CartWritePlan(
         household_id=_HH,
         store_key=_ODA,
         cycle_id="c1",
-        source="compose",
+        source=source,
         authority="automated",
         desired_lines=desired,
         recipe_groups=(),
@@ -533,3 +537,179 @@ def test_take_back_preserves_concurrent_human_edit_and_group_extra_line() -> Non
         _plan(()), standing_grp, live_grp, frozenset()
     )
     assert remove_refs == []
+
+
+def test_apply_cart_skips_quotes_for_priced_unchanged_lines() -> None:
+    live = _live(
+        lines=(
+            LiveCartLine(SkuId(1), "1", "", 1000, 3190, "NOK"),
+            LiveCartLine(SkuId(2), "2", "", 2000, 5290, "NOK"),
+            LiveCartLine(SkuId(3), "3", "", 1000, None, "NOK"),
+        )
+    )
+    gw = _FakeGateway(
+        live,
+        quotes={
+            SkuId(3): (True, Money(2500, "NOK")),
+            SkuId(99): (True, Money(1990, "NOK")),
+        },
+    )
+    st = _FakeStore()
+    add_plan = _plan(
+        (
+            DesiredCartLine(
+                SkuId(99),
+                "99",
+                2000,
+                True,
+                Reason("cart_sync.human_edit_preserved", {"quantity": 2}),
+                unit_price_minor=1990,
+            ),
+        ),
+        source="mcp",
+    )
+    res = asyncio.run(
+        apply_cart(ApplyCartContext(_T0, _D0, "c1", None, _limits(), gw, st), add_plan)
+    )
+    assert res.status == "applied"
+    assert gw.quoted_sku_batches == [[SkuId(3), SkuId(99)]]
+
+    # Same SKU priced loose and unpriced in a recipe group MUST still be quoted (and fail closed).
+    live_mixed = _live(
+        lines=(
+            LiveCartLine(SkuId(5), "5", "", 1000, 2000, "NOK"),
+            LiveCartLine(SkuId(5), "5", "rg1", 1000, None, "NOK"),
+        )
+    )
+    gw_mixed = _FakeGateway(
+        live_mixed,
+        quotes={
+            SkuId(5): (True, None),
+            SkuId(99): (True, Money(1990, "NOK")),
+        },
+    )
+    res_mixed = asyncio.run(
+        apply_cart(
+            ApplyCartContext(_T0, _D0, "c1", None, _limits(), gw_mixed, _FakeStore()), add_plan
+        )
+    )
+    assert res_mixed.status == "blocked_ceiling"
+    assert res_mixed.blockers[0].code == "cart_sync.unpriced_line_fail_closed"
+    assert gw_mixed.quoted_sku_batches == [[SkuId(5), SkuId(99)]]
+
+    # Unchanged agent-owned line MUST still be quoted to refresh safety/GTIN metadata.
+    live_agent = _live(
+        lines=(
+            LiveCartLine(SkuId(1), "1", "", 1000, 3190, "NOK"),  # household
+            LiveCartLine(SkuId(7), "7", "", 1000, 4500, "NOK"),  # agent-owned
+        )
+    )
+    gw_agent = _FakeGateway(
+        live_agent,
+        quotes={
+            SkuId(7): (True, Money(4500, "NOK")),
+            SkuId(99): (True, Money(1990, "NOK")),
+        },
+    )
+    st_agent = _FakeStore(standing={(SkuId(7), ""): 1000})
+    res_agent = asyncio.run(
+        apply_cart(ApplyCartContext(_T0, _D0, "c1", None, _limits(), gw_agent, st_agent), add_plan)
+    )
+    assert res_agent.status == "applied"
+    assert gw_agent.quoted_sku_batches == [[SkuId(7), SkuId(99)]]
+
+
+def test_apply_cart_trims_lowest_score_unlocked_lines_for_ceiling() -> None:
+    # Household already has 100 kr + 49 kr fee = 149 kr. Ceiling is 250 kr (101 kr room).
+    live = _live(
+        lines=(LiveCartLine(SkuId(1), "1", "", 1000, 10_000, "NOK"),),
+        fee=4900,
+    )
+    quotes = {
+        SkuId(2): (True, Money(5000, "NOK")),  # locked: 50 kr
+        SkuId(3): (True, Money(4000, "NOK")),  # unlocked, high score: 40 kr
+        SkuId(4): (True, Money(6000, "NOK")),  # unlocked, low score: 60 kr
+    }
+    gw = _FakeGateway(live, quotes=quotes)
+    st = _FakeStore()
+    compose_plan = _plan(
+        (
+            DesiredCartLine(
+                SkuId(2), "2", 1000, True, Reason("meals.dinner_ingredient"), score=10.0
+            ),
+            DesiredCartLine(
+                SkuId(3), "3", 1000, False, Reason("consumption.staple_due"), score=5.0
+            ),
+            DesiredCartLine(
+                SkuId(4), "4", 1000, False, Reason("consumption.staple_due"), score=1.0
+            ),
+        ),
+        source="compose",
+    )
+    res = asyncio.run(
+        apply_cart(
+            ApplyCartContext(_T0, _D0, "c1", 1, _limits(max_amount=25_000), gw, st),
+            compose_plan,
+        )
+    )
+    assert res.status == "applied"
+    applied_skus = {d.sku_id for d in res.applied_deltas}
+    assert applied_skus == {SkuId(2), SkuId(3)}
+    assert res.projected_total == Money(23_900, "NOK")
+
+    # When locked lines alone exceed the ceiling, apply_cart still fails closed.
+    gw_locked = _FakeGateway(live, quotes={SkuId(2): (True, Money(15_000, "NOK"))})
+    res_locked = asyncio.run(
+        apply_cart(
+            ApplyCartContext(
+                _T0, _D0, "c1", 1, _limits(max_amount=25_000), gw_locked, _FakeStore()
+            ),
+            _plan(
+                (
+                    DesiredCartLine(
+                        SkuId(2), "2", 1000, True, Reason("meals.dinner_ingredient"), score=10.0
+                    ),
+                ),
+                source="compose",
+            ),
+        )
+    )
+    assert res_locked.status == "blocked_ceiling"
+    assert res_locked.blockers[0].code == "cart_sync.ceiling_exceeded"
+    assert "apply_deltas" not in gw_locked.calls
+
+    # Multi-pass: sold-out drop + unpriced drop + ceiling trim still fits on pass 4.
+    gw_multi = _FakeGateway(
+        live,
+        quotes={
+            SkuId(2): (False, Money(3000, "NOK")),  # pass 1: sold out -> dropped
+            SkuId(3): (True, None),  # pass 2: unpriced -> dropped
+            SkuId(4): (True, Money(5000, "NOK")),  # kept (50 kr, score 5.0)
+            SkuId(5): (True, Money(6000, "NOK")),  # pass 3: trimmed for ceiling (60 kr, score 1.0)
+        },
+    )
+    res_multi = asyncio.run(
+        apply_cart(
+            ApplyCartContext(_T0, _D0, "c1", 1, _limits(max_amount=25_000), gw_multi, _FakeStore()),
+            _plan(
+                (
+                    DesiredCartLine(
+                        SkuId(2), "2", 1000, False, Reason("consumption.staple_due"), score=2.0
+                    ),
+                    DesiredCartLine(
+                        SkuId(3), "3", 1000, False, Reason("consumption.staple_due"), score=3.0
+                    ),
+                    DesiredCartLine(
+                        SkuId(4), "4", 1000, False, Reason("consumption.staple_due"), score=5.0
+                    ),
+                    DesiredCartLine(
+                        SkuId(5), "5", 1000, False, Reason("consumption.staple_due"), score=1.0
+                    ),
+                ),
+                source="compose",
+            ),
+        )
+    )
+    assert res_multi.status == "applied"
+    assert {d.sku_id for d in res_multi.applied_deltas} == {SkuId(4)}
+    assert res_multi.projected_total == Money(19_900, "NOK")
