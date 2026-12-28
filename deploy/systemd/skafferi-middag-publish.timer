@@ -1,0 +1,11 @@
+# User timer: checks every 2 minutes if the Middag page changed (or needs its 20 h heartbeat).
+[Unit]
+Description=Publish skafferi Middag page every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=skafferi-middag-publish.service
+
+[Install]
+WantedBy=timers.target

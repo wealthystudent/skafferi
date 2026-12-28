@@ -1,0 +1,12 @@
+# User oneshot unit: builds the read-only Middag page and publishes it to Admin Hub when changed.
+# Install: cp skafferi-middag-publish.{service,timer} ~/.config/systemd/user/, then
+#          `systemctl --user daemon-reload && systemctl --user enable --now skafferi-middag-publish.timer`.
+[Unit]
+Description=skafferi Middag page publisher
+After=default.target
+
+[Service]
+Type=oneshot
+Environment="SKAFFERI_CMD=docker exec skafferi-skafferi-1 skafferi"
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/python3 %h/Repositories/oida-v2/tools/middag_publish.py

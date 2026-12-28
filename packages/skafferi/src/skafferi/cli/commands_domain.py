@@ -11,6 +11,7 @@ from typing import Literal, cast
 
 from skafferi.cards import CardKind
 from skafferi.cards import render as render_card
+from skafferi.cards.middag_page import MiddagPageTooLargeError, build_middag_page
 from skafferi.cli.runners import (
     EXIT_CONFIG,
     EXIT_ERROR,
@@ -368,6 +369,15 @@ def cmd_status(args: argparse.Namespace, *, home: Home, runners: CliRunners) -> 
 
 def cmd_card(args: argparse.Namespace, *, home: Home, runners: CliRunners) -> int:
     raw_kind = str(args.kind)
+    if raw_kind == "middag-page":
+        with runners.open_services(home, "ro") as services:
+            try:
+                page = build_middag_page(services)
+            except MiddagPageTooLargeError as exc:
+                emit_output({"error": str(exc)}, as_json=bool(args.json))
+                return EXIT_ERROR
+            emit_output(page, as_json=False)
+        return EXIT_OK
     try:
         kind = CardKind(raw_kind)
     except ValueError:

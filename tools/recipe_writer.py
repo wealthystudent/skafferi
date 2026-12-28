@@ -21,6 +21,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,8 +206,31 @@ def main(argv: list[str] | None = None) -> int:
             took = time.perf_counter() - started
             print(f"job {job['job_id']} {job['kind']} {job['recipe_id']}: {outcome} in {took:.0f}s")
             sys.stdout.flush()
+            if outcome == "saved":
+                _refresh_middag_page()
         if args.once:
             return 0
+
+
+def _refresh_middag_page() -> None:
+    """Best-effort refresh of the Middag page right after a rewritten card is saved."""
+    admin_pub = os.environ.get("ADMIN_PUB_CMD", "admin-pub")
+    if shutil.which(shlex.split(admin_pub)[0]) is None:
+        return
+    publisher = Path(__file__).with_name("middag_publish.py")
+    if not publisher.exists():
+        return
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, str(publisher)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[-200:]
+            print(f"middag refresh skipped: {detail}", file=sys.stderr)
 
 
 if __name__ == "__main__":
