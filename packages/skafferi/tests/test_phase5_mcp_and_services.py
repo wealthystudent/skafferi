@@ -274,8 +274,9 @@ async def test_mcp_safety_boundaries_idempotency_rate_limit_and_scrubbing(tmp_pa
             arguments={"kind": "cart_summary", "include_html": True},
         )
         assert res_card.is_error is False
-        assert len(res_card.content) == 2
-        assert res_card.content[1].type == "resource"
+        assert len(res_card.content) == 1  # written as a page, so no inline HTML
+        assert res_card.structured_content is not None
+        assert res_card.structured_content["render"]["path"] in res_card.content[0].text
         assert len(list_unshown_lessons(services.db, hh)) == 1
 
         # 5. mcp_idempotency: replay returns cached result; different args raises conflict.

@@ -28,6 +28,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 - The cart is emptied when everyone goes away for the period.
 - Dinners before the delivery are not shopped for by that delivery, also when the slot is moved later.
 - A new allergy rule clears the product from the cart at once, warns about it in a paid order, and the dinner is no longer announced.
+- A stored recipe with one tip and several steps opens again instead of failing.
+- Card tools that write a page put its path, height and title in the text reply and leave the HTML out.
 - The household is told when a moved delivery comes too late for a dinner.
 - A few items added in the store no longer stop the weekly cart from being filled.
 - An order moved past a dinner no longer counts for that dinner.

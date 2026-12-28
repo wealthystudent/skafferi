@@ -202,6 +202,46 @@ def _image_hosts(services: ServiceContainer) -> frozenset[str]:
     return services.provider.descriptor.image_hosts
 
 
+def _write_card_page(
+    services: ServiceContainer,
+    ctx: McpCallContext,
+    data: dict[str, object],
+    *,
+    html: str,
+    name: str,
+    height: int,
+    title: str,
+) -> bool:
+    """Write the card as a page file and add render (host path, height, title) to data.
+
+    Returns False when no file was written (read-only scope or a write error), so the caller
+    keeps the inline HTML instead.
+    """
+    if ctx.scope == "mcp_read":
+        return False
+    out_dir, host_dir = _cards_dirs(services)
+    try:
+        written = write_page(html, out_dir, name, now=services.clock.now())
+    except OSError:
+        return False
+    data["render"] = {
+        "tool": "html_render",
+        "path": str(host_dir / written.name),
+        "height": height,
+        "title": title[:200],
+    }
+    return True
+
+
+def _card_height(view: CardView) -> int:
+    rows = len(view.days) if isinstance(view, WeekView) else 8
+    return min(2000, 90 + 64 * max(rows, 1))
+
+
+def _card_title(text: str, fallback: str) -> str:
+    return text.split("\n", 1)[0].strip() or fallback
+
+
 async def _h_get_situation(
     services: ServiceContainer, _ctx: McpCallContext, _args: Mapping[str, object]
 ) -> ToolDispatchOutcome:
@@ -231,7 +271,15 @@ async def _h_explain_cart(
             image_hosts=_image_hosts(services),
             include_html=True,
         )
-        if payload.html is not None:
+        if payload.html is not None and not _write_card_page(
+            services,
+            ctx,
+            data,
+            html=payload.html,
+            name=f"card-{CardKind.CART_SUMMARY.value}",
+            height=_card_height(view),
+            title=_card_title(payload.text, CardKind.CART_SUMMARY.value),
+        ):
             card_att = EmbeddedCardAttachment(
                 kind=CardKind.CART_SUMMARY,
                 cycle_anchor_on=view.cycle_anchor_on or ctx.on,
@@ -283,29 +331,23 @@ async def _h_get_card(
         "data": payload.data,
         "text": payload.text,
     }
-    card_att = (
-        EmbeddedCardAttachment(kind=kind, cycle_anchor_on=anchor, html=payload.html)
-        if include_html and payload.html is not None
-        else None
-    )
-    if include_html and payload.html is not None and ctx.scope != "mcp_read":
-        # The same page as a file, so the assistant renders it by path instead of retyping it.
-        # Read-only callers get the inline HTML only and never write files.
-        out_dir, host_dir = _cards_dirs(services)
-        try:
-            written: Path | None = write_page(
-                payload.html, out_dir, f"card-{kind.value}", now=services.clock.now()
-            )
-        except OSError:
-            written = None
-        if written is not None:
-            rows = len(view.days) if isinstance(view, WeekView) else 8
-            data["render"] = {
-                "tool": "html_render",
-                "path": str(host_dir / written.name),
-                "height": min(2000, 90 + 64 * max(rows, 1)),
-                "title": payload.text.split("\n", 1)[0][:200] or kind.value,
-            }
+    card_att: EmbeddedCardAttachment | None = None
+    # The page goes to a file so the assistant renders it by path instead of retyping it.
+    # The inline HTML is kept only when no file was written (read-only scope or write error).
+    if (
+        include_html
+        and payload.html is not None
+        and not _write_card_page(
+            services,
+            ctx,
+            data,
+            html=payload.html,
+            name=f"card-{kind.value}",
+            height=_card_height(view),
+            title=_card_title(payload.text, kind.value),
+        )
+    ):
+        card_att = EmbeddedCardAttachment(kind=kind, cycle_anchor_on=anchor, html=payload.html)
     return ToolDispatchOutcome(data=data, embedded_card=card_att)
 
 
@@ -329,7 +371,15 @@ async def _h_get_dinners(
                 image_hosts=_image_hosts(services),
                 include_html=True,
             )
-            if payload.html is not None:
+            if payload.html is not None and not _write_card_page(
+                services,
+                ctx,
+                data,
+                html=payload.html,
+                name=f"card-{CardKind.RECIPE.value}",
+                height=_card_height(r_view),
+                title=_card_title(payload.text, CardKind.RECIPE.value),
+            ):
                 card_att = EmbeddedCardAttachment(
                     kind=CardKind.RECIPE, cycle_anchor_on=plan_date, html=payload.html
                 )
@@ -352,7 +402,15 @@ async def _h_get_dinners(
             image_hosts=_image_hosts(services),
             include_html=True,
         )
-        if payload.html is not None:
+        if payload.html is not None and not _write_card_page(
+            services,
+            ctx,
+            data,
+            html=payload.html,
+            name=f"card-{CardKind.WEEK.value}",
+            height=_card_height(w_view),
+            title=_card_title(payload.text, CardKind.WEEK.value),
+        ):
             card_att = EmbeddedCardAttachment(
                 kind=CardKind.WEEK, cycle_anchor_on=loaded_week[0], html=payload.html
             )
