@@ -164,7 +164,6 @@ button{font:inherit;color:inherit}
       var f = document.createElement('iframe');
       f.title = d.title || 'Oppskrift';
       f.srcdoc = themed(data.cards[id]);
-      f.addEventListener('load', function () { guard(f); });
       frames.appendChild(f);
       live[id] = f;
     }
@@ -189,16 +188,6 @@ button{font:inherit;color:inherit}
     if (at < 0) return THEME + html;
     var end = html.indexOf('>', at) + 1;
     return html.slice(0, end) + THEME + html.slice(end);
-  }
-  // A link inside a card would load nothing here, so links other than #anchors do nothing.
-  function guard(f) {
-    var doc;
-    try { doc = f.contentDocument; } catch (e) { return; }
-    if (!doc) return;
-    doc.addEventListener('click', function (ev) {
-      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-      if (a && (a.getAttribute('href') || '').charAt(0) !== '#') ev.preventDefault();
-    }, true);
   }
   document.getElementById('back').addEventListener('click', close);
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && current) close(); });
