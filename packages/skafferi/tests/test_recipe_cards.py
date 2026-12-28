@@ -21,7 +21,13 @@ from skafferi.config.write import update_limits, write_starter_config
 from skafferi.identity.allergens import AllergenRuleSpec, Eu14Allergen
 from skafferi.inventory.models import PantryEntry
 from skafferi.mcp import McpRuntime
-from skafferi.meals.recipe_card import check_card, parse_card, round_amount, show_card
+from skafferi.meals.recipe_card import (
+    check_card,
+    parse_card,
+    plain_card,
+    round_amount,
+    show_card,
+)
 from skafferi.meals.recipe_lookup import LookupRecipe, find_recipes, parse_day
 from skafferi.services.guards import ServiceError
 from skafferi.store.domain_repo import (
@@ -649,3 +655,189 @@ def test_small_scaled_parts_never_show_zero() -> None:
     body["steps"][1]["text"] = "Rør inn [[smor:40]] og [[sukker:0.25]]."  # type: ignore[index]
     shown = show_card(parse_card(body), 1)
     assert all("**0" not in s.text for s in shown.steps)
+
+
+# ------------------------------------------------- stored tips and render paths
+
+
+@pytest.mark.parametrize(
+    ("steps", "tips", "expected"),
+    [
+        (["Bland alt.", "Stek."], [], [None, None]),
+        (["Bland alt."], ["Bruk smør."], ["Bruk smør."]),
+        (
+            ["Kok pasta.", "Stek reker.", "Vend sammen.", "Server."],
+            ["Spar litt pastavann."],
+            [None, None, None, "Spar litt pastavann."],
+        ),
+        (["Bland alt.", "Stek."], ["Bruk smør.", "Server varm."], [None, None]),
+        (["Bland alt.", "Stek."], ["  ", "Server   varm."], [None, "Server varm."]),
+    ],
+)
+def test_plain_card_places_stored_tips(
+    steps: list[str], tips: list[str], expected: list[str | None]
+) -> None:
+    card = plain_card(
+        title="Test",
+        lead=None,
+        minutes=None,
+        portions=2,
+        ingredients=[{"name": "pasta", "display_amount": "200 g"}],
+        steps=steps,
+        tips=tips,
+    )
+    assert [s.tip for s in card.steps] == expected
+    assert render_recipe_page(show_card(card, 2))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "tips"),
+    [
+        (["Kok pasta.", "Stek reker.", "Vend sammen."], []),
+        (["Kok pasta.", "Stek reker.", "Vend sammen."], ["Spar litt pastavann."]),
+        (["Kok pasta.", "Stek reker.", "Vend sammen."], ["Spar pastavann.", "Bruk sitron."]),
+    ],
+)
+async def test_todays_plain_recipe_shows_by_query_date_and_id(
+    tmp_path: Path, steps: list[str], tips: list[str]
+) -> None:
+    home, clock = _home(tmp_path)
+    with open_services(home, "rw", clock=clock) as services:
+        hh = services.guards.household_id
+        rid = "own:rekepasta"
+        _recipe(services, rid, "Rekepasta", steps=steps, tips=tips)
+        upsert_dinner_plan_row(
+            services.db,
+            household_id=hh,
+            plan_date=_TODAY,
+            cycle_anchor_on=_TODAY,
+            recipe_id=rid,
+            status="accepted",
+            portions=3.0,
+            chosen_by="household",
+            now=_NOW,
+        )
+        runtime = McpRuntime(services)
+        for args in (
+            {"query": "dagens oppskrift"},
+            {"plan_date": _TODAY.isoformat()},
+            {"recipe_id": rid},
+        ):
+            res = await runtime.dispatch_tool(
+                scope="mcp_chat",
+                bucket_key="tok:t",
+                token_id="t",
+                tool_name="show_recipe",
+                arguments=args,
+            )
+            data = res.structured_content  # type: ignore[attr-defined]
+            assert res.is_error is False, data
+            assert data["found"] is True
+            text = res.content[0].text  # type: ignore[union-attr]
+            assert f'"path": "{data["render"]["path"]}"' in text.splitlines()[-1]
+            assert text.splitlines()[-1].startswith("html_render ")
+            assert len(res.content) == 1
+            page = Path(data["render"]["path"]).read_text(encoding="utf-8")
+            assert "Vend sammen" in page
+
+
+def test_polished_tips_on_different_steps_render() -> None:
+    body = _card()
+    steps = body["steps"]
+    assert isinstance(steps, list)
+    steps[0] = {**steps[0], "tip": "Sikt melet."}
+    card = parse_card(body)
+    assert [s.tip for s in card.steps] == ["Sikt melet.", None, "Snu når kantene har satt seg."]
+    page = render_recipe_page(show_card(card, 4))
+    assert "Sikt melet." in page
+    assert "Snu når kantene" in page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["week", "recipe", "stock_check", "swap_picker", "cart_summary"])
+async def test_get_card_gives_path_in_text_without_html(tmp_path: Path, kind: str) -> None:
+    home, clock = _home(tmp_path)
+    with open_services(home, "rw", clock=clock) as services:
+        _recipe(services, "own:k", "Testkaker")
+        upsert_dinner_plan_row(
+            services.db,
+            household_id=services.guards.household_id,
+            plan_date=_TODAY,
+            cycle_anchor_on=_TODAY,
+            recipe_id="own:k",
+            status="accepted",
+            portions=3.0,
+            chosen_by="household",
+            now=_NOW,
+        )
+        runtime = McpRuntime(services)
+        args: dict[str, object] = {"kind": kind, "include_html": True}
+        if kind == "recipe":
+            args["recipe_id"] = "own:k"
+        res = await runtime.dispatch_tool(
+            scope="mcp_chat", bucket_key="tok:t", token_id="t", tool_name="get_card", arguments=args
+        )
+        data = res.structured_content  # type: ignore[attr-defined]
+        assert res.is_error is False, data
+        render = data["render"]
+        assert Path(render["path"]).is_file()
+        assert render["height"] >= 80
+        assert render["title"]
+        assert len(res.content) == 1  # no HTML copy
+        line = res.content[0].text.splitlines()[-1]  # type: ignore[union-attr]
+        assert json.loads(line.removeprefix("html_render ")) == {
+            k: render[k] for k in ("path", "height", "title")
+        }
+
+        ro = await runtime.dispatch_tool(
+            scope="mcp_read", bucket_key="tok:r", token_id="r", tool_name="get_card", arguments=args
+        )
+        assert ro.is_error is False
+        assert "render" not in ro.structured_content  # type: ignore[operator]
+        assert ro.content[1].type == "resource"  # read-only callers keep the inline HTML
+
+
+@pytest.mark.asyncio
+async def test_card_html_kept_when_no_file_can_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, clock = _home(tmp_path)
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("SKAFFERI_CARDS_DIR", str(blocker / "cards"))
+    with open_services(home, "rw", clock=clock) as services:
+        runtime = McpRuntime(services)
+        res = await runtime.dispatch_tool(
+            scope="mcp_chat",
+            bucket_key="tok:t",
+            token_id="t",
+            tool_name="get_card",
+            arguments={"kind": "week", "include_html": True},
+        )
+        assert res.is_error is False
+        assert "render" not in res.structured_content  # type: ignore[operator]
+        assert res.content[1].type == "resource"
+        assert "html_render" not in res.content[0].text  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_get_dinners_and_explain_cart_write_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, clock = _home(tmp_path)
+    monkeypatch.setenv("SKAFFERI_CARDS_HOST_DIR", "/host/cards")
+    with open_services(home, "rw", clock=clock) as services:
+        runtime = McpRuntime(services)
+        for tool, args in (
+            ("get_dinners", {"include_html": True}),
+            ("explain_cart", {"include_html": True}),
+        ):
+            res = await runtime.dispatch_tool(
+                scope="mcp_chat", bucket_key="tok:t", token_id="t", tool_name=tool, arguments=args
+            )
+            data = res.structured_content  # type: ignore[attr-defined]
+            assert res.is_error is False, data
+            assert data["render"]["path"].startswith("/host/cards/card-")
+            assert len(res.content) == 1
+            assert "/host/cards/card-" in res.content[0].text  # type: ignore[union-attr]

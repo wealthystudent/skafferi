@@ -566,10 +566,13 @@ def plain_card(
                 sku_id=sku if isinstance(sku, int) and not isinstance(sku, bool) else None,
             )
         )
-    tip_list = list(tips)
+    # Stored tips are not tied to a step. A single tip goes on the last step; several wait for
+    # the polish, which places each one on its own step.
+    tip_list = [t for t in (" ".join(str(t).split()) for t in tips) if t]
+    last_tip = tip_list[0] if len(tip_list) == 1 else None
     card_steps = []
     for n, s in enumerate(steps):
-        tip = tip_list[n] if n == len(steps) - 1 and len(tip_list) == 1 else None
+        tip = last_tip if n == len(steps) - 1 else None
         card_steps.append(CardStep(" ".join(str(s).split()), None, tip))
     return RecipeCard(
         title=title,

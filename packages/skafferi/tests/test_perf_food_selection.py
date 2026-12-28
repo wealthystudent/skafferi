@@ -338,6 +338,10 @@ async def test_food_selection_hot_paths_avoid_n_plus_one_and_return_rich_cards(
         assert sum(1 for v in verdicts_by_id.values() if v == "allow") == 19
 
         def _has_html_attachment(res: object) -> bool:
+            # The card is a page file named in render, or inline HTML when no file was written.
+            render = (getattr(res, "structured_content", None) or {}).get("render")
+            if isinstance(render, dict) and Path(str(render["path"])).is_file():
+                return True
             return any(
                 getattr(getattr(c, "resource", None), "mime_type", None) == "text/html"
                 for c in getattr(res, "content", ())

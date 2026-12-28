@@ -37,6 +37,15 @@ from skafferi.store.ops import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _render_hint(structured: Mapping[str, object]) -> str | None:
+    """One text line with the written page's host path, height and title for html_render."""
+    render = structured.get("render")
+    if not isinstance(render, Mapping) or not isinstance(render.get("path"), str):
+        return None
+    args = {k: render[k] for k in ("path", "height", "title") if k in render}
+    return "html_render " + json.dumps(args, ensure_ascii=False)
+
+
 class McpRateLimitedError(Exception):
     """Raised when a token_id exceeds per-minute call or mutation limits."""
 
@@ -128,12 +137,17 @@ class McpRuntime:
             if isinstance(structured.get("text"), str)
             else json.dumps(structured, ensure_ascii=False, sort_keys=True)
         )
+        render = _render_hint(structured)
+        if render is not None:
+            # Clients such as Antigravity show the model only the text part, so the page path
+            # goes there too. The HTML itself stays out: the page is rendered from the file.
+            summary_text = f"{summary_text}\n{render}"
         content: list[types.ContentBlock] = [
             types.TextContent(
                 type="text", text=scrub_text(summary_text, member_labels=member_labels)
             )
         ]
-        if outcome.embedded_card is not None:
+        if outcome.embedded_card is not None and render is None:
             card = outcome.embedded_card
             uri = f"skafferi://card/{card.kind.value}/{card.cycle_anchor_on.isoformat()}"
             scrubbed_html = scrub_text(card.html, member_labels=member_labels)
